@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !darwin && !linux
 
 // Package autostart 在非 Windows 平台上不提供开机自启。
 package autostart

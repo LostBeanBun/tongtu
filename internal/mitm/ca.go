@@ -5,7 +5,6 @@
 package mitm
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -18,7 +17,6 @@ import (
 	"fmt"
 	"math/big"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -187,25 +185,13 @@ func (ca *CA) Thumbprint() string {
 	return strings.ToUpper(hex.EncodeToString(sum[:]))
 }
 
-// Installed 检查 CA 是否已装入当前用户的受信任根证书存储。
+// Installed 检查 CA 是否已装入当前系统的受信任根证书存储。
 func Installed(ca *CA) (bool, error) {
-	if runtime.GOOS != "windows" {
-		return false, fmt.Errorf("当前系统暂不支持证书存储检测")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "certutil", "-user", "-store", "Root", ca.Thumbprint()).CombinedOutput()
-	if err != nil {
-		return false, nil // certutil 未找到证书时返回非零退出码
-	}
-	return strings.Contains(strings.ToUpper(string(out)), ca.Thumbprint()), nil
+	return installedPlatform(ca)
 }
 
-// Install 将 CA 装入当前用户受信任根证书存储（无需管理员权限）。
+// Install 将 CA 装入受信任根证书存储。
 func Install(ca *CA) error {
-	if runtime.GOOS != "windows" {
-		return fmt.Errorf("当前系统暂不支持自动安装证书")
-	}
 	certPath, _ := CertPaths(ca.dir)
 	if _, err := os.Stat(certPath); err != nil {
 		// 找不到文件时用临时文件兜底
@@ -221,46 +207,29 @@ func Install(ca *CA) error {
 		}
 		tmp.Close()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "certutil", "-user", "-addstore", "Root", certPath).CombinedOutput()
-	if ctx.Err() == context.DeadlineExceeded {
-		return fmt.Errorf("安装证书超时：可能弹出了需要点击确认的系统对话框\n  请重试并留意屏幕；或手动安装：双击 %s → 「安装证书」→ 存储位置选「当前用户」→ 「将所有的证书都放入下列存储」→「受信任的根证书颁发机构」", certPath)
-	}
-	if err != nil {
-		return fmt.Errorf("certutil 安装失败: %v: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	return installPlatform(ca, certPath)
 }
 
-// Uninstall 将 CA 从当前用户受信任根证书存储移除（幂等）。
+// Uninstall 将 CA 从受信任根证书存储移除（幂等）。
 func Uninstall(ca *CA) error {
-	if runtime.GOOS != "windows" {
-		return fmt.Errorf("当前系统暂不支持自动卸载证书")
-	}
 	ok, err := Installed(ca)
 	if err != nil || !ok {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "certutil", "-user", "-delstore", "Root", ca.Thumbprint()).CombinedOutput()
-	if ctx.Err() == context.DeadlineExceeded {
-		return fmt.Errorf("删除证书超时：可能弹出了需要点击确认的系统对话框，请重试并留意屏幕")
-	}
-	if err != nil {
-		return fmt.Errorf("certutil 删除失败: %v: %s", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	return uninstallPlatform(ca)
 }
 
 // InstallPrompt 返回安装根证书的说明文字（GUI 弹框与终端提示共用同一份说法）。
-//
-// 三个入口（启动时询问、窗口开关、托盘开关）说的话必须一致，
-// 否则用户会以为它们装的是不同的东西。
 func InstallPrompt(certPath string) string {
+	storeDesc := "仅安装到【当前用户】存储（无需管理员），私钥留在本机"
+	switch runtime.GOOS {
+	case "darwin":
+		storeDesc = "安装到【当前用户登录钥匙串】（系统会弹出密码或触控 ID 确认），私钥留在本机"
+	case "linux":
+		storeDesc = "安装到系统信任库（供当前用户及系统应用信任，可能需要系统授权弹窗 / sudo），并尝试同步到 Chrome/NSS 证书库"
+	}
 	return "首次启用「无 SNI 反代」需要安装本地根证书：\n\n" +
-		"  · 仅安装到【当前用户】存储（无需管理员），私钥留在本机\n" +
+		"  · " + storeDesc + "\n" +
 		"  · 仅对配置列出的域名解密（默认 steamcommunity / raw.githubusercontent），其余流量端到端隧道不解密\n" +
 		"  · Firefox 使用自带证书库，需手动导入 ca.crt；卸载：tongtu cert uninstall\n\n" +
 		fmt.Sprintf("证书文件：%s", certPath)

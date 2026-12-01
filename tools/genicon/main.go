@@ -22,7 +22,28 @@ func main() {
 		path = os.Args[1]
 	}
 
-	// PNG 预览模式
+	// PNG 预览 / 模板模式
+	if len(os.Args) > 1 && os.Args[1] == "--template" {
+		outPath := "internal/icon/icon_template.png"
+		size := 48
+		if len(os.Args) > 2 {
+			outPath = os.Args[2]
+		}
+		if len(os.Args) > 3 {
+			fmt.Sscanf(os.Args[3], "%d", &size)
+		}
+		img := renderWith(size, pixelTemplate)
+		f, err := os.Create(outPath)
+		if err != nil {
+			die(err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, img); err != nil {
+			die(err)
+		}
+		fmt.Println("已生成模板图标", outPath)
+		return
+	}
 	if strings.HasSuffix(strings.ToLower(path), ".png") {
 		size := 256
 		if len(os.Args) > 2 {
@@ -60,12 +81,16 @@ func die(err error) {
 
 // render 以 4 倍超采样渲染 s x s 图标。
 func render(s int) *image.NRGBA {
+	return renderWith(s, pixel)
+}
+
+func renderWith(s int, fn func(x, y, n float64) (r, g, b, a float64)) *image.NRGBA {
 	const ss = 4
 	n := s * ss
 	buf := make([]float64, n*n*4)
 	for y := 0; y < n; y++ {
 		for x := 0; x < n; x++ {
-			r, g, b, a := pixel(float64(x)+0.5, float64(y)+0.5, float64(n))
+			r, g, b, a := fn(float64(x)+0.5, float64(y)+0.5, float64(n))
 			i := (y*n + x) * 4
 			buf[i], buf[i+1], buf[i+2], buf[i+3] = r, g, b, a
 		}
@@ -137,6 +162,27 @@ func pixel(x, y, n float64) (r, g, b, a float64) {
 		r, g, b = 0.98, 0.99, 1.0
 	}
 	return
+}
+
+// pixelTemplate 渲染 macOS 菜单栏模板图标：纯黑单色帆船剪影 + 透明背景。
+// 相比带圆角方框的常规图标，适当放大船体以适配 16x16pt 菜单栏视觉比例。
+func pixelTemplate(x, y, n float64) (r, g, b, a float64) {
+	u := (x/n-0.5)/1.22 + 0.5
+	v := (y/n-0.5)/1.22 + 0.5
+
+	hull := [][2]float64{
+		{0.18, 0.71}, {0.82, 0.71}, {0.73, 0.835}, {0.58, 0.88}, {0.42, 0.88}, {0.27, 0.835},
+	}
+	sailR := [][2]float64{{0.53, 0.14}, {0.53, 0.665}, {0.82, 0.665}}
+	sailL := [][2]float64{{0.47, 0.22}, {0.47, 0.665}, {0.20, 0.665}}
+
+	if inPolygon(u, v, hull) ||
+		inRect(u, v, 0.485, 0.12, 0.515, 0.71) ||
+		inPolygon(u, v, sailR) ||
+		inPolygon(u, v, sailL) {
+		return 0, 0, 0, 1
+	}
+	return 0, 0, 0, 0
 }
 
 func lerp(a, b, t float64) float64 { return a + (b-a)*t }

@@ -83,8 +83,10 @@ type pausePreset struct {
 }
 
 func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() error, onCheckUpdate func()) {
-	systray.SetIcon(icon.ICO)
-	systray.SetTitle("通途")
+	systray.SetTemplateIcon(icon.Template(), icon.Tray())
+	if runtime.GOOS != "darwin" {
+		systray.SetTitle("通途")
+	}
 	systray.SetTooltip("通途（Tongtu）· 网络加速（Steam / GitHub）")
 
 	title := systray.AddMenuItem("通途 网络加速", "右键开关；改动会保存到 config.yaml")

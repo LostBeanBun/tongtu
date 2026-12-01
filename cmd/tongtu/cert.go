@@ -13,7 +13,7 @@ var certCmd = &cobra.Command{
 	Use:   "cert",
 	Short: "管理「无 SNI 反代」的本地根证书",
 	Long: `管理无 SNI 反代所需的本地根证书（CA）：
-  - 证书与私钥保存在 %APPDATA%\tongtu\（ca.crt / ca.key）
+  - 证书与私钥保存在通途数据目录（Windows: %APPDATA%\tongtu；macOS: ~/Library/Application Support/tongtu）
   - 安装目标为【当前用户】受信任的根证书存储，无需管理员权限
   - 仅对配置 mitm.domains 列出的域名解密，其余流量端到端隧道不解密`,
 }

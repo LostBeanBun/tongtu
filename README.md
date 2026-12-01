@@ -5,7 +5,7 @@
 
 > 天堑变通途 —— 轻量的 Steam / GitHub 网络加速。
 
-面向境内网络的 **Steam 社区**与 **GitHub 及其附属站点**加速工具（Windows x64，独立实现、绿色单文件）：
+面向境内网络的 **Steam 社区**与 **GitHub 及其附属站点**加速工具（Windows x64、macOS arm64/amd64）：
 用「干净解析 + 系统代理接管 + 无 SNI 反代」绕过 DNS 污染与 SNI 封锁。
 
 > 📖 面向使用者的完整教程见 **[USAGE.md](USAGE.md)**。本文档偏原理与开发。
@@ -127,6 +127,7 @@ GFW 会对特定域名做 **SNI 阻断**：同一 IP 换 SNI 即被 RST。既然
 ## 环境要求
 
 - Windows 10/11 x64
+- macOS 11+（Apple Silicon arm64 或 Intel amd64；菜单栏应用，当前无独立日志窗口）
 - 构建需 Go 1.21+；运行只需 `tongtu.exe`
 
 ## 构建
@@ -248,7 +249,9 @@ rsrc -arch amd64 -ico internal/icon/icon.ico -manifest cmd/tongtu/tongtu.manifes
 ### 发布与升级
 
 重要版本会打 `vX.Y.Z` tag，推上去后由 [`.github/workflows/release.yml`](.github/workflows/release.yml)
-自动完成：跑质量门 → 构建 Windows x64 单文件 → 生成 `SHA256SUMS.txt` 与发布说明 → 发布 GitHub Release。
+自动完成：跑质量门 → 构建 Windows、macOS 与 Linux 产物 → 生成 `SHA256SUMS.txt` 与发布说明 → 发布 GitHub Release。macOS 构建分别在 Apple Silicon 与 Intel runner 上执行。
+
+macOS 发布默认生成未签名应用。需要给下载用户提供免手动绕过 Gatekeeper 的构建时，在仓库 Actions Secrets 中配置 `MACOS_CERTIFICATE_P12`（Developer ID Application 证书的 Base64）、`MACOS_CERTIFICATE_PASSWORD`、`MACOS_SIGNING_IDENTITY`、`APPLE_ID`、`APPLE_TEAM_ID` 与 `APPLE_APP_PASSWORD`。凭据完整时流水线会签名、验证、公证并装订票据；凭据未配置时保留未签名包，配置不完整时构建失败。
 CI（[`ci.yml`](.github/workflows/ci.yml)）在每次 push / PR 时跑 gofmt、vet、staticcheck、跨平台编译与测试。
 
 升级方式（绿色单文件，没有安装器）：

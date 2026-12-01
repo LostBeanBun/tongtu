@@ -226,14 +226,68 @@ var startCmd = &cobra.Command{
 			go runTodoBoard(a, cfg, watchStop)
 		}
 
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+
+		shutdown := func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			var errs []error
+			if err := a.Shutdown(ctx); err != nil {
+				errs = append(errs, err)
+			} else {
+				// 状态还原成功：顺手回收本轮监护令牌，别在数据目录里留下陈旧文件。
+				// 还原失败时故意留着——监护进程还能凭它做兜底还原。
+				releaseGuard()
+				// 同样撤掉断电自愈项：系统里已经没有需要还原的东西了。
+				// （还原失败时不撤，留给下次登录的 __recover 兜底；系统状态仍被别的活着的
+				//  实例持有时也不撤——那是它的兜底，撤了会让它裸奔。）
+				if shouldDisarmRunOnce() {
+					disarmRunOnce(log)
+				}
+			}
+			if err := cs.Shutdown(ctx); err != nil {
+				errs = append(errs, err)
+			}
+			if !flagNoTray {
+				tray.Exit()
+			}
+			// 通知「注销/关机」路径：还原已经完成，可以放行会话结束了。
+			close(shutdownDone)
+			if len(errs) > 0 {
+				return errs[0]
+			}
+			return nil
+		}
+
 		if !flagNoTray {
 			// 托盘「显示/隐藏窗口」：窗口点 X 只是隐藏，用它（或左键点托盘图标）再调出来。
+			// 非 Windows 平台没有独立窗口（onWindow == nil），左右键点击托盘均直接弹出托盘菜单。
 			var toggleWindow func() error
 			if hasLogWindow {
 				toggleWindow = toggleLogWindow
 			}
 			ready := make(chan struct{}, 1)
-			go tray.Run(a, signalQuit, func() {
+			fmt.Println("  托盘图标已就绪（右键可退出并还原系统设置）")
+			fmt.Println("  按 Ctrl+C 停止")
+			// 双击启动的实例在托盘就绪后弹出通途自己的窗口；随后与控制台分离，
+			// 于是「关掉启动它的终端窗口」不再影响运行（详见 bringUpUI）。
+			go bringUpUI(ready, log, !flagHidden)
+
+			// 退出信号在后台等待：收到信号后完成还原并调用 tray.Exit() 结束主线程上的托盘循环。
+			// macOS 要求 Cocoa 托盘事件循环必须运行在进程主线程上，因此 tray.Run 在此同步执行。
+			shutdownErr := make(chan error, 1)
+			go func() {
+				select {
+				case <-sig:
+					fmt.Println("\n收到中断信号，正在停止…")
+				case <-quit:
+					fmt.Println("\n正在停止…")
+				}
+				shutdownErr <- shutdown()
+			}()
+
+			tray.Run(a, signalQuit, func() {
 				select {
 				case ready <- struct{}{}:
 				default:
@@ -241,11 +295,10 @@ var startCmd = &cobra.Command{
 			}, toggleWindow, func() {
 				checkUpdateDialog(log)
 			})
-			fmt.Println("  托盘图标已就绪（右键可退出并还原系统设置）")
-			// 双击启动的实例在托盘就绪后弹出通途自己的窗口；随后与控制台分离，
-			// 于是「关掉启动它的终端窗口」不再影响运行（详见 bringUpUI）。
-			go bringUpUI(ready, log, !flagHidden)
-		} else if hasLogWindow && !flagHidden {
+			return <-shutdownErr
+		}
+
+		if hasLogWindow && !flagHidden {
 			// --no-tray：没有托盘，窗口是唯一的界面
 			if err := showLogWindow(); err != nil {
 				log.Warn("无法创建界面窗口，保留控制台窗口以便查看日志", "err", err)
@@ -253,46 +306,15 @@ var startCmd = &cobra.Command{
 				log.Info("窗口已打开：点 × 只隐藏窗口，服务继续运行（退出请执行 tongtu stop）")
 			}
 		}
-
 		fmt.Println("  按 Ctrl+C 停止")
 
-		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 		select {
 		case <-sig:
 			fmt.Println("\n收到中断信号，正在停止…")
 		case <-quit:
 			fmt.Println("\n正在停止…")
 		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		var errs []error
-		if err := a.Shutdown(ctx); err != nil {
-			errs = append(errs, err)
-		} else {
-			// 状态还原成功：顺手回收本轮监护令牌，别在数据目录里留下陈旧文件。
-			// 还原失败时故意留着——监护进程还能凭它做兜底还原。
-			releaseGuard()
-			// 同样撤掉断电自愈项：系统里已经没有需要还原的东西了。
-			// （还原失败时不撤，留给下次登录的 __recover 兜底；系统状态仍被别的活着的
-			//  实例持有时也不撤——那是它的兜底，撤了会让它裸奔。）
-			if shouldDisarmRunOnce() {
-				disarmRunOnce(log)
-			}
-		}
-		if err := cs.Shutdown(ctx); err != nil {
-			errs = append(errs, err)
-		}
-		if !flagNoTray {
-			tray.Exit()
-		}
-		// 通知「注销/关机」路径：还原已经完成，可以放行会话结束了。
-		close(shutdownDone)
-		if len(errs) > 0 {
-			return errs[0]
-		}
-		return nil
+		return shutdown()
 	},
 }
 

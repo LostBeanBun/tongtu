@@ -15,7 +15,10 @@ var autostartCmd = &cobra.Command{
 	Short: "管理开机自启",
 	Long: `管理开机自启。
 
-使用 HKCU Run 键（无需管理员），登录时以当前用户权限启动。`,
+以当前用户权限在登录时启动（无需管理员权限）：
+  - Windows: HKCU Run 键
+  - macOS:   ~/Library/LaunchAgents/com.tongtu.agent.plist
+  - Linux:   ~/.config/autostart/tongtu.desktop`,
 }
 
 var autostartOnCmd = &cobra.Command{

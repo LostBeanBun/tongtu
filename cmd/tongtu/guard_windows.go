@@ -4,6 +4,8 @@ package main
 
 import (
 	"errors"
+	"io"
+	"os/exec"
 	"syscall"
 	"time"
 	"unsafe"
@@ -16,6 +18,9 @@ const (
 	createNoWindow         = 0x08000000
 	createBreakawayFromJob = 0x01000000
 )
+
+// attachGuardPipe Windows 使用 OpenProcess(SYNCHRONIZE) 等父进程句柄，无需管道。
+func attachGuardPipe(*exec.Cmd) (io.Closer, io.Closer) { return nil, nil }
 
 // inJobObject 报告当前进程是否运行在作业对象里。
 //

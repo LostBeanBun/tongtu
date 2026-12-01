@@ -2,7 +2,7 @@
 
 > 天堑变通途 —— 轻量的 Steam / GitHub 网络加速。
 
-本文档面向**使用者**，讲清「怎么装、怎么用、怎么排查」。原理与开发细节见 [README.md](README.md)。
+本文档面向**使用者**，讲清「怎么装、怎么用、怎么排查」。原理与开发细节见 [README.md](README.md)。当前提供 Windows 与 macOS 版本；文中 Windows 专用操作会注明平台。
 
 ---
 
@@ -25,6 +25,16 @@
 ---
 
 ## 2. 安装
+
+### macOS
+
+下载与你的 Mac 芯片对应的 `tongtu-版本-darwin-arm64.tar.gz`（Apple 芯片）或 `darwin-amd64`（Intel），解压后将 `Tongtu.app` 移到“应用程序”或其他固定目录，再双击打开。应用在菜单栏显示通途图标，右键菜单可暂停、退出、切换加速与自启；当前 macOS 版本不提供 Windows 式日志窗口，日志保存在 `~/Library/Application Support/tongtu/tongtu.log`，配置位于同目录。
+
+首次从网络下载时，macOS 可能提示无法验证开发者。当前发布包未签名/公证时，需在“系统设置 → 隐私与安全性”允许打开，或在终端对已确认来源的应用移除隔离标记：`xattr -dr com.apple.quarantine /Applications/Tongtu.app`。系统代理通过 `networksetup` 更新各网络服务的 HTTP/HTTPS 设置；如果组织策略或系统权限阻止修改，应用会报告失败并回滚已执行的更改。
+
+无 SNI 反代需要将本地根证书加入当前用户登录钥匙串，macOS 会要求用户确认。卸载前先从菜单退出并关闭开机自启；需要移除根证书时运行 `tongtu cert uninstall`，再删除 `Tongtu.app` 和 `~/Library/Application Support/tongtu`。LaunchAgent 自启项位于 `~/Library/LaunchAgents/com.tongtu.agent.plist`。
+
+Windows 安装步骤如下：
 
 1. 取得 `tongtu.exe`（约 9 MB，Windows x64 单文件，无需 .NET / 运行时）。
 2. 放到任意目录，例如 `D:\Tools\tongtu\`。

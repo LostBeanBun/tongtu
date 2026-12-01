@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -110,10 +111,11 @@ func foreignGuardOwner(gi guardInfo, self int, alive func(int) bool) (int, bool)
 
 // guardRunner 管理监护进程的生命周期（同一时刻只需要一个）。
 type guardRunner struct {
-	mu      sync.Mutex
-	token   string
-	started bool
-	alive   bool
+	mu        sync.Mutex
+	token     string
+	started   bool
+	alive     bool
+	pipeWrite io.Closer
 	// breakawayFailed 记录监护进程是否因为作业对象限制而没能脱离主进程。
 	// 不能脱离时它会随主进程一起被结束，崩溃防护实际失效——必须在界面与日志里说清楚，
 	// 不能让用户以为「有监护进程就万无一失」。
@@ -199,6 +201,10 @@ func releaseGuard() {
 	}
 	guard.mu.Lock()
 	token := guard.token
+	if guard.pipeWrite != nil {
+		_ = guard.pipeWrite.Close()
+		guard.pipeWrite = nil
+	}
 	guard.mu.Unlock()
 	if token == "" || gi.PID != os.Getpid() || gi.Token != token {
 		return
@@ -252,7 +258,7 @@ func startGuard(log *slog.Logger) {
 	}
 	// 每次都新建 *exec.Cmd：Start() 失败后同一个对象可能已经被标记为「已启动」，
 	// 再调一次只会得到 exec: already started，回退分支就永远走不通（已踩过）。
-	spawn := func(breakaway bool) (*exec.Cmd, error) {
+	spawn := func(breakaway bool) (*exec.Cmd, io.Closer, error) {
 		cmd := exec.Command(self, guardSubcommand,
 			"--guard-pid", fmt.Sprint(os.Getpid()),
 			"--guard-token", token)
@@ -261,14 +267,27 @@ func startGuard(log *slog.Logger) {
 		//   - CREATE_BREAKAWAY_FROM_JOB：万一主进程在会「关闭即杀子进程」的作业对象里，
 		//     监护进程也能脱身（作业对象不允许脱离时会失败，此时退回普通启动）。
 		cmd.SysProcAttr = guardSysProcAttr(breakaway)
-		return cmd, cmd.Start()
+		r, w := attachGuardPipe(cmd)
+		if err := cmd.Start(); err != nil {
+			if r != nil {
+				_ = r.Close()
+			}
+			if w != nil {
+				_ = w.Close()
+			}
+			return cmd, nil, err
+		}
+		if r != nil {
+			_ = r.Close()
+		}
+		return cmd, w, nil
 	}
-	cmd, err := spawn(true)
+	cmd, pipeW, err := spawn(true)
 	if err != nil {
 		breakawayErr := err
 		// 作业对象不允许脱离：退回普通启动。此时监护进程会随主进程一起被结束，
 		// 崩溃防护实际失效——必须明确告诉用户，别让人以为有保障。
-		cmd, err = spawn(false)
+		cmd, pipeW, err = spawn(false)
 		if err == nil {
 			guard.markBreakawayFailed()
 			guardLog("监护进程无法脱离作业对象（%v），已退回普通启动（崩溃防护受限 in_job=%v）",
@@ -288,6 +307,12 @@ func startGuard(log *slog.Logger) {
 		}
 		return
 	}
+	guard.mu.Lock()
+	if guard.pipeWrite != nil {
+		_ = guard.pipeWrite.Close()
+	}
+	guard.pipeWrite = pipeW
+	guard.mu.Unlock()
 	guardLog("监护进程已启动 pid=%d（主进程 %d）", cmd.Process.Pid, os.Getpid())
 	// 等待子进程结束：它退出后（例如被误杀）轮询会重新拉起。
 	go func() {

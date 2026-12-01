@@ -353,10 +353,11 @@ func TestEnsureInstalledCheckOnly(t *testing.T) {
 	}
 }
 
-// TestCertStoreUnsupportedOnNonWindows 非 Windows 平台必须明确报「不支持」，而不是假装成功。
+// TestCertStoreUnsupportedOnNonWindows 不支持自动证书存储的平台必须明确报「不支持」，而不是假装成功。
 func TestCertStoreUnsupportedOnNonWindows(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Windows 支持当前用户证书存储")
+	switch runtime.GOOS {
+	case "windows", "darwin", "linux":
+		t.Skipf("%s 已支持证书存储管理", runtime.GOOS)
 	}
 	ca, err := LoadOrCreate(t.TempDir())
 	if err != nil {

@@ -46,13 +46,14 @@ jobs:
         run: |
           GOOS=windows GOARCH=amd64 go build ./...
           GOOS=linux GOARCH=amd64 go build ./...
+          GOOS=linux GOARCH=arm64 go build ./...
 
   test:
     name: 测试（${{ matrix.os }}）
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -106,3 +107,13 @@ jobs:
             done <<< "$summary"
             exit "$status"
           fi
+
+      - name: go build & go test -race（macOS）
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          go build ./...
+          go vet ./...
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          "$(go env GOPATH)/bin/staticcheck" ./...
+          go test -race ./... -count=1 -timeout 20m

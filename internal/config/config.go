@@ -147,13 +147,18 @@ func Default() *Config {
 	}
 }
 
-// Dir 返回配置与状态文件目录（%APPDATA%\tongtu）。
+// Dir 返回配置与状态文件目录：
+//   - Windows: %APPDATA%\tongtu
+//   - macOS:   ~/Library/Application Support/tongtu
+//   - Linux:   $XDG_CONFIG_HOME/tongtu 或 ~/.config/tongtu
 func Dir() string {
-	base := os.Getenv("APPDATA")
-	if base == "" {
-		base = "."
+	if base := os.Getenv("APPDATA"); base != "" {
+		return filepath.Join(base, "tongtu")
 	}
-	return filepath.Join(base, "tongtu")
+	if base, err := os.UserConfigDir(); err == nil && base != "" {
+		return filepath.Join(base, "tongtu")
+	}
+	return filepath.Join(".", "tongtu")
 }
 
 // DefaultPath 返回默认配置文件路径。

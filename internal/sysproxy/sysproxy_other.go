@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !darwin && !linux
 
 // 非 Windows 平台的占位实现，保证交叉编译与单元测试可在其他平台进行。
 package sysproxy
