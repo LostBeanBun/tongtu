@@ -249,6 +249,9 @@ type focusStop struct {
 func focusStopsOf(l uiLayout) []focusStop {
 	stops := make([]focusStop, 0, len(l.Regions)+3)
 	for _, r := range l.Regions {
+		if r.Kind == uiHotspot {
+			continue // 整块卡片的点击是鼠标捷径，不该占用 Tab 顺序
+		}
 		stops = append(stops, focusStop{ID: r.ID, Top: r.Rect.Top, Left: r.Rect.Left})
 	}
 	if l.Filter.Right > l.Filter.Left {
@@ -621,13 +624,17 @@ func (w *logWindow) invokeAction(hwnd windows.Handle, id string) {
 
 	act := currentWindowActions()
 	switch id {
+	case uiIDOverview:
+		w.showOverview()
+	case uiIDLogView, uiIDChartCard, uiIDActivityCard:
+		w.showLogView()
 	case uiIDSys, uiIDMITM:
 		if act.ToggleMode == nil {
 			w.toast("当前实例没有可用的开关实现", styleWarn)
 			return
 		}
 		w.toggleMode(act, id)
-	case uiIDServices:
+	case uiIDServices, uiIDServiceCard:
 		w.showServicesMenu(hwnd)
 	case uiIDSelfTest:
 		w.runSelfTest(act)
@@ -684,11 +691,11 @@ func (w *logWindow) invokeAction(hwnd windows.Handle, id string) {
 		// 因为 0.7.0 起它可以定时自动恢复，时长是这次操作的一部分。
 		w.showPauseMenu(hwnd, act)
 	case uiIDSites:
-		w.toggleSitesPanel(hwnd)
+		w.toggleSitesPanel()
 	case uiIDSiteAdd:
 		w.addSiteFromInput()
 	case uiIDProbe:
-		w.toggleProbePanel(hwnd)
+		w.toggleProbePanel()
 	case uiIDProbeRun:
 		w.runProbeFromInput()
 	case uiIDProbeCopy:
@@ -965,33 +972,61 @@ func windowText(h windows.Handle) string {
 	return strings.TrimSpace(windows.UTF16ToString(buf[:n]))
 }
 
-// toggleSitesPanel 打开 / 关闭卡片区的自定义站点面板（第二行的「站点」按钮）。
+// viewValue 返回当前视图（加锁：后台 goroutine 与测试也会读）。
+func (w *logWindow) viewValue() uiView {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.view
+}
+
+// setView 切换卡片区视图。整个窗口只有这一个写入点：改值、重排、重绘与焦点处理
+// 都在这里完成，避免三处调用各自记得清理互斥字段（以前正是这样漏的）。
+// 返回是否真的发生了变化（同一视图重复点击不必重排）。
+func (w *logWindow) setView(v uiView) bool {
+	w.mu.Lock()
+	changed := w.view != v
+	w.view = v
+	w.mu.Unlock()
+	if !changed {
+		return false
+	}
+	w.layout()
+	if hwnd := w.handle(); hwnd != 0 {
+		procInvalidateRect.Call(uintptr(hwnd), 0, 0)
+		// 焦点先交回窗口：离开日志视图时日志控件会被隐藏，不能让键盘停在一个
+		// 看不见的控件上；站点 / 诊断随后再把焦点给它们自己的输入框。
+		procSetFocus.Call(uintptr(hwnd))
+	}
+	return true
+}
+
+// showOverview 切到概览（Dashboard）。它是主界面，再点一次也不会关闭。
+func (w *logWindow) showOverview() { w.setView(uiViewOverview) }
+
+// showLogView 切到运行日志（过滤框 + RichEdit 日志）。
+func (w *logWindow) showLogView() { w.setView(uiViewLog) }
+
+// toggleSitesPanel 打开 / 关闭卡片区的自定义站点面板（顶部「站点」标签）。
 //
-// 打开时顺带把焦点给输入框：用户点这个按钮就是想加/删站点，让他再点一次输入框
+// 打开时顺带把焦点给输入框：用户点这个标签就是想加/删站点，让他再点一次输入框
 // 纯属多余。列表在后台读取——app 层可能正持锁重写 hosts（切开关 / 暂停之后），
 // 窗口线程不能为了几行文字去等它。
-func (w *logWindow) toggleSitesPanel(hwnd windows.Handle) {
+func (w *logWindow) toggleSitesPanel() {
+	// 关闭永远可用：即使当前实例不能管理站点，也不该把用户困在面板里。
+	if w.viewValue() == uiViewSites {
+		w.setView(uiViewLog)
+		return
+	}
 	act := currentWindowActions()
 	if act.Sites == nil || act.AddSite == nil {
 		w.toast("当前实例无法管理自定义站点", styleWarn)
 		return
 	}
-	open := !w.panelSnapshot().Open || w.panelSnapshot().Kind != uiPanelSites
-	w.mu.Lock()
-	w.sitesOpen = open
-	w.probeOpen = false // 两种面板互斥：打开站点就等于离开诊断
-	w.mu.Unlock()
-
-	w.layout()
-	if open {
-		if edit := w.siteEditHandle(); edit != 0 {
-			procSetFocus.Call(uintptr(edit))
-		}
-		go w.applySites(hwnd, act, false)
+	w.setView(uiViewSites)
+	if edit := w.siteEditHandle(); edit != 0 {
+		procSetFocus.Call(uintptr(edit))
 	}
-	if hwnd != 0 {
-		procInvalidateRect.Call(uintptr(hwnd), 0, 0)
-	}
+	go w.applySites(w.handle(), act, false)
 }
 
 // applySites 在后台读取最新站点列表、写回窗口状态，再请窗口线程重排（绘制 / 命中）。

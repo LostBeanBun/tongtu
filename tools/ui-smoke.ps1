@@ -347,6 +347,11 @@ Write-Host ("      窗口已就绪：系统代理={0} RunOnce={1}" -f `
 [UiSmokeNative]::Force($hwnd)
 Start-Sleep -Milliseconds 600
 Shot $hwnd (Join-Path $ShotDir "01-ready.png") | Out-Null
+# 默认视图必须是概览：托盘左键/双击打开后看到的第一屏就是 Dashboard。
+$layout0 = Get-UILayout
+if ($null -eq $layout0 -or [string]$layout0.view -ne "overview") {
+    $script:failures.Add("启动后的默认视图不是「概览」（view='$($layout0.view)'）")
+}
 
 Write-Host "[3/10] 从 /ui/layout 取「暂停」按钮矩形…" -ForegroundColor Gray
 $btn = Get-Region "pause"
@@ -412,6 +417,19 @@ if (-not $labelResumed) { $script:failures.Add("恢复后按钮标签没有变�
 
 # —— 6. 日志区右键 → 复制代理地址 ——
 Write-Host "[6/10] 日志区右键「复制代理地址」…" -ForegroundColor Gray
+# 概览（Dashboard）是默认视图，卡片区里没有日志控件；先点顶部「日志」标签切过去。
+$logTab = Get-Region "logview"
+if ($null -eq $logTab) {
+    $script:failures.Add("界面里没有「日志」标签（id=logview）")
+} else {
+    $lx, $ly = Get-RegionCenter $logTab
+    [UiSmokeNative]::Click(($org.X + $lx), ($org.Y + $ly))
+    Start-Sleep -Milliseconds 400
+    $afterTab = Get-UILayout
+    if ($null -eq $afterTab -or [string]$afterTab.view -ne "log") {
+        $script:failures.Add("点「日志」标签后视图没有切到日志（view='$($afterTab.view)'）")
+    }
+}
 Set-Clipboard -Value "tongtu-sentinel"
 [UiSmokeNative]::Force($hwnd)
 Start-Sleep -Milliseconds 500

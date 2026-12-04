@@ -36,6 +36,9 @@ func TestUILayoutSnapshot(t *testing.T) {
 	if snap.Paused {
 		t.Error("未暂停时快照不应标记为暂停")
 	}
+	if snap.View != "log" {
+		t.Errorf("未打开面板时 view 应为 log，实际 %q", snap.View)
+	}
 	if len(snap.Regions) != len(l.Regions) {
 		t.Fatalf("区域数量不符: 快照 %d，布局 %d", len(snap.Regions), len(l.Regions))
 	}
@@ -103,6 +106,9 @@ func TestUILayoutSnapshotSitesPanel(t *testing.T) {
 	if !snap.SitesOpen {
 		t.Error("面板打开时快照应标记 sites_open")
 	}
+	if snap.View != "sites" {
+		t.Errorf("站点面板打开时 view 应为 sites，实际 %q", snap.View)
+	}
 	if len(snap.Sites) != 2 || snap.Sites[0] != "a.com" || snap.Sites[1] != "b.com" {
 		t.Errorf("快照里的站点列表不对：%v", snap.Sites)
 	}
@@ -113,6 +119,46 @@ func TestUILayoutSnapshotSitesPanel(t *testing.T) {
 	snap2 := uiLayoutSnapshot().(uiSnapshot)
 	if snap2.SitesOpen || len(snap2.Sites) != 0 {
 		t.Errorf("日志模式下不该标记面板：%+v", snap2)
+	}
+}
+
+// TestUILayoutSnapshotOverview 概览打开时快照要标记 overview_open，
+// 并且不能同时标成站点 / 诊断面板（三种视图互斥）。
+func TestUILayoutSnapshotOverview(t *testing.T) {
+	uiSnapMu.Lock()
+	old := uiSnap
+	uiSnapMu.Unlock()
+	t.Cleanup(func() {
+		uiSnapMu.Lock()
+		uiSnap = old
+		uiSnapMu.Unlock()
+	})
+
+	st := layoutStatus()
+	panel := uiPanelState{Open: true, Kind: uiPanelOverview}
+	l := computeUILayout(855, 481, 96, st, panel, fixedMeasure, fixedMeasure)
+	recordUILayout(l, 855, 481, st)
+
+	snap := uiLayoutSnapshot().(uiSnapshot)
+	if !snap.OverviewOpen {
+		t.Error("概览打开时快照应标记 overview_open")
+	}
+	if snap.View != "overview" {
+		t.Errorf("概览打开时 view 应为 overview，实际 %q", snap.View)
+	}
+	if snap.SitesOpen || snap.ProbeOpen {
+		t.Errorf("概览不该同时标成站点 / 诊断面板：%+v", snap)
+	}
+	// 脚本要能按 ID 点到「日志」标签回到日志视图。
+	found := false
+	for _, r := range snap.Regions {
+		if r.ID == uiIDLogView && r.Label == "日志" && r.Right > r.Left {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Error("概览快照里应有可点的「日志」标签")
 	}
 }
 
@@ -136,6 +182,9 @@ func TestUILayoutSnapshotProbePanel(t *testing.T) {
 	snap := uiLayoutSnapshot().(uiSnapshot)
 	if !snap.ProbeOpen || snap.ProbeHost != "github.com" {
 		t.Errorf("快照应标记诊断面板与目标域名：%+v", snap)
+	}
+	if snap.View != "probe" {
+		t.Errorf("诊断面板打开时 view 应为 probe，实际 %q", snap.View)
 	}
 	if !snap.ProbeBusy || snap.ProbeVerdict != "" {
 		t.Errorf("诊断中快照应标记 busy 且没有结论：%+v", snap)

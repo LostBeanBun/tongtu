@@ -14,6 +14,7 @@ coverage.txt
 *~
 Thumbs.db
 desktop.ini
+.DS_Store
 
 # 本机 Defender 排除项的执行结果（tools/add-defender-exclusion.ps1 生成）
 tools/defender-exclusion.log

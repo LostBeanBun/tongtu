@@ -14,8 +14,6 @@ import (
 	"time"
 	"unsafe"
 
-	"golang.org/x/sys/windows"
-
 	"tongtu/internal/clipboard"
 	"tongtu/internal/selfcheck"
 )
@@ -42,38 +40,22 @@ func (w *logWindow) setProbeInputText(s string) {
 	}
 }
 
-// toggleProbePanel 打开 / 关闭卡片区的域名诊断面板（第二行的「诊断」按钮）。
+// toggleProbePanel 打开 / 关闭卡片区的域名诊断面板（顶部「诊断」标签）。
 //
-// 与站点面板互斥：打开诊断就离开站点，反之亦然。打开时把焦点给输入框，
-// 用户点这个按钮就是想查一个域名，不该再让他点一次输入框。
-func (w *logWindow) toggleProbePanel(hwnd windows.Handle) {
-	p := w.panelSnapshot()
-	open := !p.Open || p.Kind != uiPanelProbe
-	w.mu.Lock()
-	w.probeOpen = open
-	w.sitesOpen = false // 两种面板互斥
-	w.mu.Unlock()
-
-	act := currentWindowActions()
-	if open && act.Probe == nil {
+// 打开时把焦点给输入框：用户点这个标签就是想查一个域名，不该再让他点一次输入框。
+func (w *logWindow) toggleProbePanel() {
+	if w.viewValue() == uiViewProbe {
+		w.setView(uiViewLog) // 再点一次关闭：焦点由 setView 交回窗口
+		return
+	}
+	if currentWindowActions().Probe == nil {
 		// 面板照常打开：把「为什么不能诊断」写在建议区，比只弹一句提示更容易看到。
 		w.setProbeFailure("当前实例不支持诊断")
 		w.toast("当前实例不支持诊断", styleWarn)
 	}
-
-	w.layout()
-	if hwnd != 0 {
-		procInvalidateRect.Call(uintptr(hwnd), 0, 0)
-	}
-	if open {
-		if edit := w.probeEditHandle(); edit != 0 {
-			procSetFocus.Call(uintptr(edit))
-		}
-		return
-	}
-	// 关闭面板后输入框被隐藏，焦点得交回窗口，否则键盘会停在一个看不见的控件上。
-	if hwnd != 0 {
-		procSetFocus.Call(uintptr(hwnd))
+	w.setView(uiViewProbe)
+	if edit := w.probeEditHandle(); edit != 0 {
+		procSetFocus.Call(uintptr(edit))
 	}
 }
 

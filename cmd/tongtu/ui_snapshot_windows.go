@@ -34,6 +34,13 @@ type uiSnapshot struct {
 	Paused  bool               `json:"paused"`
 	Regions []uiRegionSnapshot `json:"regions"`
 
+	// View 是卡片区当前视图（overview / log / sites / probe）。三个 *Open 布尔保留给
+	// 既有脚本，但新脚本只需要读这一个字段，不必自己拼「哪个布尔为真」。
+	View string `json:"view"`
+
+	// 概览（Dashboard）：默认视图，脚本据此知道现在不是日志视图。
+	OverviewOpen bool `json:"overview_open"`
+
 	// 自定义站点面板：打开时日志控件让位，脚本得知道当前在哪个视图，
 	// 否则会照着旧快照去点已经隐藏的日志控件。
 	SitesOpen bool     `json:"sites_open"`
@@ -62,15 +69,21 @@ func recordUILayout(l uiLayout, clientW, clientH int32, st windowStatus) {
 			Left: r.Rect.Left, Top: r.Rect.Top, Right: r.Rect.Right, Bottom: r.Rect.Bottom,
 		})
 	}
-	snap := &uiSnapshot{DPI: l.DPI, ClientW: clientW, ClientH: clientH, Paused: st.Paused, Regions: regions}
+	snap := &uiSnapshot{DPI: l.DPI, ClientW: clientW, ClientH: clientH, Paused: st.Paused, Regions: regions, View: "log"}
 	// 面板打开时快照要标明是哪种视图：脚本据此决定点日志控件还是面板控件。
 	if l.PanelOpen {
-		if l.PanelKind == uiPanelProbe {
+		switch l.PanelKind {
+		case uiPanelProbe:
+			snap.View = "probe"
 			snap.ProbeOpen = true
 			snap.ProbeHost = l.ProbeHost
 			snap.ProbeBusy = l.ProbeBusy
 			snap.ProbeVerdict = l.ProbeVerdict
-		} else {
+		case uiPanelOverview:
+			snap.View = "overview"
+			snap.OverviewOpen = true
+		default:
+			snap.View = "sites"
 			snap.SitesOpen = true
 			for _, row := range l.SiteRows {
 				snap.Sites = append(snap.Sites, row.Pattern)

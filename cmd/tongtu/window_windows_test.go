@@ -250,6 +250,28 @@ func countColorIn(m *memDC, rgb uint32, r rectT) int {
 	return n
 }
 
+// colorDistance 是两个 RGB 颜色的曼哈顿距离（用于判断像素属于哪一层）。
+func colorDistance(a, b uint32) int {
+	d := 0
+	for shift := uint(0); shift <= 16; shift += 8 {
+		av, bv := int((a>>shift)&0xFF), int((b>>shift)&0xFF)
+		if av > bv {
+			d += av - bv
+		} else {
+			d += bv - av
+		}
+	}
+	return d
+}
+
+// isGlassSurface 判断像素是否属于卡片玻璃，而不是卡片外的窗口底。
+//
+// 玻璃是「卡片底色到上沿高光」的渐变，不再是一个精确色值，因此不能再用
+// == cardRGB 断言；离卡片色更近就说明它落在玻璃上（圆角切掉的地方会露出窗口底）。
+func isGlassSurface(c, card, bg uint32) bool {
+	return c == card || colorDistance(c, card) < colorDistance(c, bg)
+}
+
 // TestDrawRegionDim 「添加」按钮在输入框为空时只是「不可用」：文字降到三级色阶，
 // 即使鼠标悬停也不铺交互底色——看起来不能点的东西不该在鼠标移上去时发亮。
 func TestDrawRegionDim(t *testing.T) {
@@ -344,16 +366,16 @@ func TestSitePanelRowFeedback(t *testing.T) {
 	dpi, th := lw.dpi, lw.themeDarkSet
 	savedTheme, savedStatus := lw.theme, lw.status
 	savedHover, savedPress := lw.hoverID, lw.pressID
-	savedOpen, savedSites := lw.sitesOpen, lw.sites
+	savedView, savedSites := lw.view, lw.sites
 	lw.theme, lw.status = th, windowStatus{}
 	lw.hoverID, lw.pressID = uiSiteDelID(sites[0].Pattern), ""
-	lw.sitesOpen, lw.sites = true, sites
+	lw.view, lw.sites = uiViewSites, sites
 	lw.mu.Unlock()
 	defer func() {
 		lw.mu.Lock()
 		lw.theme, lw.status = savedTheme, savedStatus
 		lw.hoverID, lw.pressID = savedHover, savedPress
-		lw.sitesOpen, lw.sites = savedOpen, savedSites
+		lw.view, lw.sites = savedView, savedSites
 		lw.mu.Unlock()
 	}()
 
@@ -510,15 +532,22 @@ func TestLogCardFilledAndInset(t *testing.T) {
 
 	cardRGB, bgRGB, hairRGB := colorRefToRGB(theme.cardBG), colorRefToRGB(theme.bg), colorRefToRGB(theme.hairline)
 	top := pad + headH
-	if got := m.pixel(pad+inset+2, top+inset+2); got != cardRGB {
-		t.Errorf("卡片内部应铺卡片底色：像素为 %#06x", got)
+	if got := m.pixel(pad+inset+2, top+inset+2); !isGlassSurface(got, cardRGB, bgRGB) {
+		t.Errorf("卡片内部应是玻璃渐变（卡片色附近）：像素为 %#06x", got)
 	}
 	if got := m.pixel(pad+1, top+1); got != bgRGB {
 		t.Errorf("卡片四角应被圆角切掉（露出窗口底色）：像素为 %#06x", got)
 	}
-	// 内边距那一圈也必须是卡片底色（控件内缩后露出来的就是它）
-	if got := m.pixel(pad+inset/2, top+inset/2); got != cardRGB {
-		t.Errorf("内边距区域应是卡片底色：像素为 %#06x", got)
+	// 内边距那一圈也必须是卡片玻璃（控件内缩后露出来的就是它）
+	if got := m.pixel(pad+inset/2, top+inset/2); !isGlassSurface(got, cardRGB, bgRGB) {
+		t.Errorf("内边距区域应是卡片玻璃：像素为 %#06x", got)
+	}
+	// Liquid Glass 的两条硬证据：上沿 1 像素高光，以及顶亮底暗的渐变。
+	if got, want := m.pixel(cardW/2, top+1), colorRefToRGB(theme.rim); got != want {
+		t.Errorf("卡片上沿应有 1 像素玻璃高光：像素为 %#06x，期望 %#06x", got, want)
+	}
+	if a, b := m.pixel(cardW/2, top+inset+2), m.pixel(cardW/2, (top+cr.Bottom-pad)/2); a == b {
+		t.Errorf("玻璃应有顶亮底暗的渐变：顶部与中部同为 %#06x", a)
 	}
 	if got := m.pixel(cardW/2, top-1); got != hairRGB {
 		t.Errorf("卡片上沿应有 1 像素发丝线：像素为 %#06x", got)
@@ -963,14 +992,14 @@ func TestLogCardEdgeDrawn(t *testing.T) {
 
 	pad, headH := scaleDPI(uiPadDIP, dpi), scaleDPI(uiHeaderDIP, dpi)
 	hair := colorRefToRGB(theme.hairline)
-	cardRGB := colorRefToRGB(theme.cardBG)
+	cardRGB, bgRGB := colorRefToRGB(theme.cardBG), colorRefToRGB(theme.bg)
 	var total, filled int
 	for y := int32(0); y < cr.Bottom; y++ {
 		for x := int32(0); x < cr.Right; x++ {
-			switch m.pixel(x, y) {
-			case hair:
+			switch c := m.pixel(x, y); {
+			case c == hair:
 				total++
-			case cardRGB:
+			case isGlassSurface(c, cardRGB, bgRGB):
 				filled++
 			}
 		}
@@ -1304,4 +1333,108 @@ func editSelection(edit windows.Handle) (uint32, uint32) {
 	procSendMessageW.Call(uintptr(edit), emGetSel,
 		uintptr(unsafe.Pointer(&start)), uintptr(unsafe.Pointer(&end)))
 	return start, end
+}
+
+// TestAuroraPaintsGlassBackdrop 窗口底不是纯色：光斑中心必须比背景更亮/更偏色，
+// 否则玻璃卡片压上去与普通深灰没有区别。
+func TestAuroraPaintsGlassBackdrop(t *testing.T) {
+	lw.mu.Lock()
+	th := lw.themeDarkSet
+	lw.mu.Unlock()
+	if th.bgBrush == 0 || th.accent == 0 {
+		t.Fatal("深色主题的画刷尚未准备好")
+	}
+	const w, h = 400, 300
+	m := newMemDC(w, h)
+	if m == nil {
+		t.Fatal("无法创建内存 DC")
+	}
+	defer m.close()
+	client := rectT{Left: 0, Top: 0, Right: w, Bottom: h}
+	procFillRect.Call(m.dc, uintptr(unsafe.Pointer(&client)), th.bgBrush)
+	bg := colorRefToRGB(th.bg)
+	paintAurora(m.dc, th, client)
+	// 第一团光斑的中心：这里离背景色应最远。
+	cx, cy := client.Left+w/7, client.Top+h/6
+	if got := m.pixel(cx, cy); got == bg {
+		t.Errorf("光斑中心仍是纯背景色 %#06x：玻璃后面没有可透出的层次", got)
+	}
+}
+
+// TestOverviewPaintsGlassTiles 概览不是「只有几何」：每块统计卡、吞吐图、服务卡与最近活动
+// 都必须真的画出玻璃上沿高光；否则 Dashboard 只是一堆空矩形。
+func TestOverviewPaintsGlassTiles(t *testing.T) {
+	if err := showLogWindow(); err != nil {
+		t.Skipf("当前会话无法创建窗口: %v", err)
+	}
+	lw.mu.Lock()
+	dpi, th := lw.dpi, lw.themeDarkSet
+	savedTheme, savedStatus, savedView := lw.theme, lw.status, lw.view
+	lw.theme = th
+	lw.status = windowStatus{
+		Title: "通途 Tongtu 0.1.0", State: "运行中", Level: stateOK,
+		Items:         []windowStatusItem{{Label: "系统代理", On: true, Action: uiIDSys}},
+		ActiveTunnels: 3, BytesIn: 1 << 20, BytesOut: 1 << 15,
+		UptimeSec: 5000, Listen: "127.0.0.1:8899", Services: []string{"steam"},
+	}
+	lw.view = uiViewOverview
+	lw.mu.Unlock()
+	defer func() {
+		lw.mu.Lock()
+		lw.theme, lw.status, lw.view = savedTheme, savedStatus, savedView
+		lw.mu.Unlock()
+	}()
+
+	w, h := scaleDPI(860, dpi), scaleDPI(520, dpi)
+	st := lw.statusSnapshot()
+	l := computeUILayout(w, h, dpi, st,
+		uiPanelState{Open: true, Kind: uiPanelOverview}, lw.measureText, lw.measureTitle)
+	m := newMemDC(w, h)
+	if m == nil {
+		t.Fatal("无法创建内存 DC")
+	}
+	defer m.close()
+	client := rectT{Left: 0, Top: 0, Right: w, Bottom: h}
+	procFillRect.Call(m.dc, uintptr(unsafe.Pointer(&client)), th.bgBrush)
+	lw.paintContent(m.dc, l)
+
+	rim := colorRefToRGB(th.rim)
+	rects := append([]rectT{}, l.Stats...)
+	rects = append(rects, l.Chart, l.DashAside, l.DashActivity)
+	checked := 0
+	for _, r := range rects {
+		if r.Right <= r.Left || r.Bottom <= r.Top {
+			continue
+		}
+		checked++
+		if got := m.pixel((r.Left+r.Right)/2, r.Top+1); got != rim {
+			t.Errorf("玻璃卡 %+v 的上沿没有高光：像素 %#06x，期望 %#06x", r, got, rim)
+		}
+	}
+	if checked < 5 {
+		t.Fatalf("概览应画出至少 5 块玻璃卡（4 个统计 + 图表/列表/活动），实际 %d", checked)
+	}
+}
+
+// TestShowRestoresMinimizedWindow：从托盘左键 / 「显示/隐藏窗口」回来时，
+// 最小化的窗口必须还原。ShowWindow(SW_SHOW) 只激活、不还原，曾经会让人
+// 点了托盘却只看到任务栏上的一个按钮。
+func TestShowRestoresMinimizedWindow(t *testing.T) {
+	if err := showLogWindow(); err != nil {
+		t.Skipf("当前会话无法创建窗口: %v", err)
+	}
+	hwnd := lw.handle()
+	if hwnd == 0 {
+		t.Fatal("窗口句柄不可用")
+	}
+	procShowWindow.Call(uintptr(hwnd), swMinimize)
+	if iconic, _, _ := procIsIconic.Call(uintptr(hwnd)); iconic == 0 {
+		t.Skip("当前会话无法最小化窗口")
+	}
+	if err := showLogWindow(); err != nil {
+		t.Fatalf("重新显示窗口失败: %v", err)
+	}
+	if iconic, _, _ := procIsIconic.Call(uintptr(hwnd)); iconic != 0 {
+		t.Error("显示窗口后仍是最小化状态：应还原到原来的大小")
+	}
 }

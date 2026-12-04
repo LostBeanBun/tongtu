@@ -263,9 +263,10 @@ var startCmd = &cobra.Command{
 		if !flagNoTray {
 			// 托盘「显示/隐藏窗口」：窗口点 X 只是隐藏，用它（或左键点托盘图标）再调出来。
 			// 非 Windows 平台没有独立窗口（onWindow == nil），左右键点击托盘均直接弹出托盘菜单。
-			var toggleWindow func() error
+			var toggleWindow, showWindow func() error
 			if hasLogWindow {
 				toggleWindow = toggleLogWindow
+				showWindow = showLogWindow
 			}
 			ready := make(chan struct{}, 1)
 			fmt.Println("  托盘图标已就绪（右键可退出并还原系统设置）")
@@ -292,7 +293,7 @@ var startCmd = &cobra.Command{
 				case ready <- struct{}{}:
 				default:
 				}
-			}, toggleWindow, func() {
+			}, toggleWindow, showWindow, func() {
 				checkUpdateDialog(log)
 			})
 			return <-shutdownErr
@@ -509,6 +510,13 @@ func windowStatusOf(a *app.App, cfg *config.Config) windowStatus {
 		Detail: detail,
 		// 待办数量只读缓存（见 todo.go）：算它要问证书存储与自启注册表，不能塞进 3 秒轮询。
 		TodoN: todos.count(),
+
+		UptimeSec:     st.UptimeSec,
+		ActiveTunnels: st.Proxy.Active,
+		BytesIn:       st.Proxy.BytesIn,
+		BytesOut:      st.Proxy.BytesOut,
+		Listen:        st.Listen,
+		Services:      append([]string(nil), st.Services...),
 	}
 }
 

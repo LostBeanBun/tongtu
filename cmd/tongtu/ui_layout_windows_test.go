@@ -69,9 +69,9 @@ func TestUILayoutRightAlignsControls(t *testing.T) {
 			btns = append(btns, r)
 		}
 	}
-	// 退出 / 日志 / 打开配置 / 服务组 / 站点 / 自检 / 诊断 / 暂停 + 只看警告（无待办时不出现「待办」）
-	if len(btns) != 9 {
-		t.Fatalf("应有 9 个幽灵按钮，实际 %d", len(btns))
+	// 退出 / 更多 / 打开配置 / 服务组 / 自检 / 暂停 + 只看警告（无待办时不出现「待办」）
+	if len(btns) != 7 {
+		t.Fatalf("应有 7 个幽灵按钮，实际 %d", len(btns))
 	}
 	if btns[0].ID != uiIDQuit || btns[0].Rect.Right != w-pad {
 		t.Errorf("最右侧应是「退出」并贴右留白：%+v", btns[0])
@@ -574,6 +574,79 @@ func TestUILayoutProbeActions(t *testing.T) {
 	}
 }
 
+// —— 概览（Dashboard）——
+
+// TestUILayoutOverview 概览始终有四个统计块、吞吐图与一组视图标签；
+// 正常高度下还应有右侧服务卡与底部最近活动，且所有区域都落在客户区内。
+func TestUILayoutOverview(t *testing.T) {
+	st := layoutStatus()
+	st.UptimeSec = 90
+	st.ActiveTunnels = 3
+	st.BytesIn, st.BytesOut = 1024*1024, 128*1024
+	st.Listen = "127.0.0.1:19180"
+	st.Services = []string{"steam", "github"}
+	panel := uiPanelState{Open: true, Kind: uiPanelOverview}
+	l := computeUILayout(860, 520, 96, st, panel, fixedMeasure, fixedMeasure)
+
+	if !l.PanelOpen || l.PanelKind != uiPanelOverview {
+		t.Fatalf("应标记为概览视图：open=%v kind=%v", l.PanelOpen, l.PanelKind)
+	}
+	if len(l.Stats) != 4 {
+		t.Fatalf("概览应有四个统计块，实际 %d：%+v", len(l.Stats), l.Stats)
+	}
+	if l.Chart.Right <= l.Chart.Left || l.ChartPlot.Right <= l.ChartPlot.Left {
+		t.Errorf("吞吐图应可用：chart=%+v plot=%+v", l.Chart, l.ChartPlot)
+	}
+	if l.DashAside.Right <= l.DashAside.Left {
+		t.Errorf("宽窗口下应显示右侧服务卡：%+v", l.DashAside)
+	}
+	if l.DashActivity.Right <= l.DashActivity.Left {
+		t.Errorf("正常高度下应显示最近活动：%+v", l.DashActivity)
+	}
+	// 视图标签固定四个，且不被动作按钮挤掉
+	tabs := 0
+	for _, r := range l.Regions {
+		if r.Kind == uiTab {
+			tabs++
+			if r.Rect.Bottom > int32(uiHeaderDIP) {
+				t.Errorf("标签超出顶部区域：%+v", r)
+			}
+		}
+	}
+	if tabs != 4 {
+		t.Errorf("应有四个视图标签，实际 %d", tabs)
+	}
+	// 统计块横向不重叠，且都在卡片内
+	for i, r := range l.Stats {
+		if r.Left < l.Card.Left || r.Right > l.Card.Right {
+			t.Errorf("统计块超出卡片：%+v card=%+v", r, l.Card)
+		}
+		if i > 0 && r.Left < l.Stats[i-1].Right {
+			t.Errorf("统计块重叠：%+v / %+v", l.Stats[i-1], r)
+		}
+	}
+
+	// 窄 / 矮窗口：统计块折成 2×2，先放弃右栏与最近活动，图表仍要在。
+	narrow := computeUILayout(360, 340, 96, st, panel, fixedMeasure, fixedMeasure)
+	if len(narrow.Stats) != 4 {
+		t.Fatalf("窄窗口仍应保留四个统计块，实际 %d", len(narrow.Stats))
+	}
+	if narrow.DashAside.Right > narrow.DashAside.Left {
+		t.Errorf("窄窗口应放弃右栏：%+v", narrow.DashAside)
+	}
+	if narrow.DashActivity.Right > narrow.DashActivity.Left {
+		t.Errorf("矮窗口应放弃最近活动：%+v", narrow.DashActivity)
+	}
+	if narrow.Chart.Right <= narrow.Chart.Left {
+		t.Errorf("窄窗口仍应保留吞吐图：%+v", narrow.Chart)
+	}
+	for _, r := range narrow.Regions {
+		if r.Rect.Left < 0 || r.Rect.Right > 360 || r.Rect.Bottom > 340 {
+			t.Errorf("区域超出客户区：%+v", r.Rect)
+		}
+	}
+}
+
 // regionByID 从几何里找一块区域（测试用）。
 func regionByID(l uiLayout, id string) (uiRegion, bool) {
 	for _, r := range l.Regions {
@@ -582,4 +655,36 @@ func regionByID(l uiLayout, id string) (uiRegion, bool) {
 		}
 	}
 	return uiRegion{}, false
+}
+
+// TestUILayoutRegionIDsUnique 同一帧里不能出现两个同 ID 的区域。
+// 命中、悬停与快照都按 ID 找人，ID 重复会让「悬停图表时日志标签也一起亮」
+// 这类错误悄悄发生（概览的图表卡就曾复用日志标签的 ID）。
+func TestUILayoutRegionIDsUnique(t *testing.T) {
+	st := layoutStatus()
+	st.Services = []string{"steam"}
+	panels := []uiPanelState{
+		{Open: true, Kind: uiPanelOverview},
+		{Open: false},
+		{Open: true, Kind: uiPanelSites, Sites: []uiSite{{Pattern: "a.com"}}},
+		{Open: true, Kind: uiPanelProbe, ProbeHost: "github.com"},
+	}
+	for _, size := range [][2]int32{{860, 520}, {360, 340}} {
+		for _, p := range panels {
+			l := computeUILayout(size[0], size[1], 96, st, p, fixedMeasure, fixedMeasure)
+			seen := make(map[string]int, len(l.Regions))
+			for _, r := range l.Regions {
+				seen[r.ID]++
+			}
+			for id, n := range seen {
+				if id == "" {
+					t.Errorf("区域 ID 不能为空（%v, %+v）", size, p)
+					continue
+				}
+				if n > 1 {
+					t.Errorf("区域 ID %q 出现了 %d 次（%v, kind=%v）", id, n, size, p.Kind)
+				}
+			}
+		}
+	}
 }

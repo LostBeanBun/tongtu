@@ -101,6 +101,8 @@ const (
 
 	swShow         = 0x5
 	swShowMaximize = 0x3
+	swMinimize     = 0x6
+	swRestore      = 0x9
 	swpNoZOrder    = 0x0004
 	swpNoActivate  = 0x0010
 
@@ -233,7 +235,8 @@ const (
 	// 顶部状态条与卡片工具条的度量（DIP，绘制与命中判定共用，见 ui_layout_windows.go）
 	uiRow1DIP      = 36 // 第一行：小图标 / 标题 / 状态词 / 开关胶囊
 	uiRow2DIP      = 26 // 第二行：详情（或轻量提示）/ 动作按钮
-	uiHeaderDIP    = uiRow1DIP + uiRow2DIP
+	uiTabRowDIP    = 32 // 第三行：视图标签（概览 / 日志 / 站点 / 诊断）
+	uiHeaderDIP    = uiRow1DIP + uiRow2DIP + uiTabRowDIP
 	uiToolbarDIP   = 30  // 日志卡片内的工具条：过滤框 + 只看警告
 	uiControlDIP   = 22  // 胶囊与按钮的高度
 	uiGapDIP       = 8   // 控件之间的水平间距
@@ -256,10 +259,18 @@ const (
 	uiMinWDIP          = 620 // 窗口最小宽度
 	uiMinHDIP          = 320 // 窗口最小高度
 
-	uiPadDIP         = 12 // 客户区四周留白
-	uiCardPadDIP     = 8  // 日志卡片的内边距（内容相对卡片内缩的距离）
-	uiRadiusDIP      = 10 // 日志卡片圆角半径
-	uiGhostRadiusDIP = 6  // 幽灵按钮的圆角半径
+	uiPadDIP     = 12 // 客户区四周留白
+	uiCardPadDIP = 8  // 卡片的内边距（内容相对卡片内缩的距离）
+	uiRadiusDIP  = 16 // 主卡片圆角半径（Liquid Glass：大圆角）
+	// 概览（Dashboard）：统计块 / 图表 / 列表 / 最近活动的度量。
+	// 用固定高度保证切换视图时上半部分不跳动，窄窗口再按可用空间收敛。
+	uiStatDIP         = 92
+	uiTileRadiusDIP   = 13
+	uiDashGapDIP      = 10
+	uiDashActivityDIP = 96
+	uiChartTitleDIP   = 30
+	uiTrafficPoints   = 28 // 实时吞吐图保留的采样点数（每次状态轮询一个点）
+	uiFontStatPT      = 18
 
 	// 轻量提示与过滤防抖
 	uiToastMS       = 3200 // 轻量提示显示时长（毫秒）
@@ -272,7 +283,7 @@ const (
 // 窗口类名、窗口标题（常驻，避免被 GC 回收）。
 var (
 	classNamePtr   = utf16Ptr("TongtuLogWindow")
-	windowTitlePtr = utf16Ptr("通途 Tongtu — 运行日志")
+	windowTitlePtr = utf16Ptr("通途 Tongtu")
 )
 
 // gdi32 提供字体与画刷相关 API（HICON/画刷/字体都在 gdi32）。
@@ -288,6 +299,7 @@ var (
 	procSendMessageW                  = user32.NewProc("SendMessageW")
 	procPostMessageW                  = user32.NewProc("PostMessageW")
 	procIsWindowVisible               = user32.NewProc("IsWindowVisible")
+	procIsIconic                      = user32.NewProc("IsIconic")
 	procGetClientRect                 = user32.NewProc("GetClientRect")
 	procMoveWindow                    = user32.NewProc("MoveWindow")
 	procSetWindowPos                  = user32.NewProc("SetWindowPos")
@@ -334,6 +346,15 @@ var (
 	procEndPaint   = user32.NewProc("EndPaint")
 	procFillRect   = user32.NewProc("FillRect")
 	procDrawTextW  = user32.NewProc("DrawTextW")
+
+	// Liquid Glass：圆角裁剪 + 线性渐变 + 软光斑。GDI 不做真透明，
+	// 这里用「预混色 + 分层填充」实现同样的视觉层次（见 fillRoundGradient / paintAurora）。
+	procCreateRoundRectRgn = gdi32.NewProc("CreateRoundRectRgn")
+	procSelectClipRgn      = gdi32.NewProc("SelectClipRgn")
+	procSaveDC             = gdi32.NewProc("SaveDC")
+	procRestoreDC          = gdi32.NewProc("RestoreDC")
+	procDeleteGDIObject    = gdi32.NewProc("DeleteObject")
+	procGradientFill       = windows.NewLazySystemDLL("msimg32.dll").NewProc("GradientFill")
 
 	procShcoreDpiAwareness    = windows.NewLazySystemDLL("shcore.dll").NewProc("SetProcessDpiAwareness")
 	procDwmSetWindowAttr      = windows.NewLazySystemDLL("dwmapi.dll").NewProc("DwmSetWindowAttribute")
@@ -425,15 +446,17 @@ type windowState struct {
 //     不改色相，因此看起来是同一个设计的两种明度，而不是两种风格。
 //  2. 语义色（强调蓝 / 正常绿 / 降级橙）深浅两套同样共用色相，只在明度上分层——
 //     浅色压深一档（压在亮底上足黑），深色用「提升层」高亮度变体（压在暗底上足亮）。
-//  3. 每个颜色职责唯一：状态点只负责「开关状态」，文字只用文字色阶（一/二/三级），
-//     强调色只给标题。避免同一个颜色既表状态又表强调的配色噪音。
+//  3. 每个颜色职责唯一：状态点只负责「开关状态」，文字只用文字色阶；
+//     强调蓝给品牌标题、当前标签与下行曲线，绿色同时表示「开 / 正常 / 上行」。
+//     避免同一个颜色既表状态又表强调的配色噪音。
 //  4. 对比度按 WCAG 校准：正文 ≥7:1，次要文字 ≥4.5:1，弱化文字与状态点（图形）≥3:1。
 type uiTheme struct {
 	dark bool
 
 	// 表面与线条
 	bg       uint32 // 窗口底色（系统模糊不可用时的回退填充）
-	cardBG   uint32 // 日志卡片底色
+	cardBG   uint32 // 主卡片底色
+	elevated uint32 // 主卡片里再抬一层的子卡片（统计块 / 图表 / 列表）
 	hairline uint32 // 发丝线：状态条分隔线、卡片描边
 
 	// 文字三级（对比度依次递减）
@@ -451,18 +474,31 @@ type uiTheme struct {
 	// 交互反馈：中性叠加色，由底色与文字色按比例混合而来（见 resolveTheme）。
 	// 保持中性灰、不引入新色相，因此不会和语义色抢「谁在表达状态」。
 	//
-	// 注意：常态**不铺底**（控件平时只有文字与状态点），底色只在悬停/按下/选中时出现。
-	// 这样状态点始终落在窗口底色上，对比度不受交互底色影响。
+	// 注意：交互底色只在悬停/按下/选中时出现；开关胶囊常态铺一层极淡的玻璃材质
+	// （glass），状态点仍画在它上面，文字对比度按 glass 而不是 bg 校准。
 	hover uint32 // 悬停 / 按下底色（胶囊与幽灵按钮共用）
 	input uint32 // 输入框（过滤框）的常态底色
+
+	// Liquid Glass 材质：玻璃胶囊的常态底色，以及卡片的 1 像素上沿高光 / 下沿暗边。
+	// 三者都由底色与文字色混出来，不引入新色相；只负责「这是一块玻璃」，
+	// 不参与状态表达（状态仍由状态点与语义文字色承担）。
+	glass uint32
+	rim   uint32
+	shade uint32
 
 	// GDI 对象（每个主题一套：切换主题时整套替换，不新建也不删除）
 	bgBrush       uintptr // bg
 	cardBrush     uintptr // cardBG
+	elevatedBrush uintptr // elevated
+	accentBrush   uintptr // accent（图表 / 进度条）
 	okBrush       uintptr // ok
+	warnBrush     uintptr // warn（降级状态的进度条）
 	offBrush      uintptr // off
 	hoverBrush    uintptr // hover
 	inputBrush    uintptr // input
+	glassBrush    uintptr // glass
+	rimBrush      uintptr // rim
+	shadeBrush    uintptr // shade
 	hairlineBrush uintptr // hairline（分隔线用 FillRect）
 	hairlinePen   uintptr // hairline（描边用 RoundRect）
 	textPen       uintptr // text（键盘焦点环用：中性高对比，不占用语义色）
@@ -510,36 +546,38 @@ func (t uiTheme) styleColor(s logStyle) uint32 {
 	}
 }
 
-// 配色取 iOS 系统色：深浅各一套、共用色相、只分亮度；界面是常规窗口——
-// 不透明底色 + 圆角卡片 + 一条发丝分隔线，靠配色层次而不是特效来区分区域。
+// 配色取 iOS 系统色：深浅各一套、共用色相、只分亮度；Liquid Glass 的高光/暗边也由
+// 这些颜色预混出来——界面靠配色与明暗层次区分区域，不依赖系统模糊材质。
 var (
 	themeDark = resolveTheme(uiTheme{
 		dark:     true,
-		bg:       rgb(28, 28, 30),    // #1C1C1E systemBackground
-		cardBG:   rgb(44, 44, 46),    // #2C2C2E secondarySystemBackground
-		hairline: rgb(58, 58, 60),    // #3A3A3C separator
-		text:     rgb(242, 242, 247), // #F2F2F7 label（对卡片 12.5:1）
-		muted:    rgb(174, 174, 178), // #AEAEB2 secondaryLabel（6.3:1）
-		faint:    rgb(152, 152, 157), // #98989D（4.9:1）
-		accent:   rgb(64, 156, 255),  // #409CFF 深色「提升层」systemBlue（4.9:1）
-		ok:       rgb(48, 209, 88),   // #30D158 systemGreen（6.9:1）
-		warn:     rgb(255, 159, 10),  // #FF9F0A systemOrange
-		danger:   rgb(255, 107, 97),  // #FF6B61 同色相 H≈4°（对卡片 4.9:1）
-		off:      rgb(142, 142, 147), // #8E8E93（4.3:1）
+		bg:       rgb(8, 8, 12),      // #08080C 近黑底，让卡片浮起来
+		cardBG:   rgb(23, 23, 31),    // #17171F 主卡片
+		elevated: rgb(31, 31, 41),    // #1F1F29 子卡片（统计 / 图表 / 列表）
+		hairline: rgb(44, 44, 57),    // #2C2C39 描边与网格
+		text:     rgb(244, 244, 250), // #F4F4FA（对卡片 16.7:1）
+		muted:    rgb(166, 166, 184), // #A6A6B8（7.7:1）
+		faint:    rgb(126, 126, 143), // #7E7E8F（4.6:1）
+		accent:   rgb(139, 150, 255), // #8B96FF 靛蓝强调色（6.9:1）
+		ok:       rgb(69, 224, 160),  // #45E0A0
+		warn:     rgb(255, 180, 84),  // #FFB454
+		danger:   rgb(255, 111, 125), // #FF6F7D
+		off:      rgb(142, 142, 156), // #8E8E9C
 	})
 	themeLight = resolveTheme(uiTheme{
 		dark:     false,
-		bg:       rgb(242, 242, 247), // #F2F2F7
+		bg:       rgb(243, 243, 248), // #F3F3F8
 		cardBG:   rgb(255, 255, 255), // #FFFFFF
-		hairline: rgb(209, 209, 214), // #D1D1D6
-		text:     rgb(28, 28, 30),    // #1C1C1E（对卡片 17.0:1）
-		muted:    rgb(99, 99, 102),   // #636366（6.0:1）
-		faint:    rgb(124, 124, 128), // #7C7C80（4.2:1）
-		accent:   rgb(10, 111, 216),  // #0A6FD8（同色相 H=211°，4.9:1）
-		ok:       rgb(36, 138, 61),   // #248A3D（同色相 H=135°，4.4:1）
-		warn:     rgb(168, 90, 0),    // #A85A00（同色相 H≈32°）
-		danger:   rgb(196, 43, 31),   // #C42B1F（同色相 H≈4°，对窗口底 5.1:1）
-		off:      rgb(124, 124, 128), // #7C7C80（4.2:1）
+		elevated: rgb(250, 250, 253), // #FAFAFD
+		hairline: rgb(214, 214, 224), // #D6D6E0
+		text:     rgb(24, 24, 32),    // #181820（对卡片 17.6:1）
+		muted:    rgb(96, 96, 110),   // #60606E（6.2:1）
+		faint:    rgb(122, 122, 138), // #7A7A8A（4.2:1）
+		accent:   rgb(76, 87, 200),   // #4C57C8（同色相 H≈235°，6.0:1）
+		ok:       rgb(30, 143, 98),   // #1E8F62（同色相 H≈156°）
+		warn:     rgb(178, 98, 0),    // #B26200（同色相 H≈33°）
+		danger:   rgb(194, 47, 63),   // #C22F3F（同色相 H≈354°）
+		off:      rgb(123, 123, 138), // #7B7B8A
 	})
 )
 
@@ -565,6 +603,17 @@ func resolveTheme(t uiTheme) uiTheme {
 	}
 	t.hover = blend(t.bg, t.text, hoverA)
 	t.input = blend(t.cardBG, t.text, inputA)
+	// 玻璃材质：深色在卡片色上抬一档，浅色在白色与窗口底之间取中——
+	// 都用同一套底色混出来，因此深浅两套仍是同一个设计的两种明度。
+	if t.dark {
+		t.glass = blend(t.cardBG, rgb(255, 255, 255), 0.05)
+		t.rim = blend(t.glass, rgb(255, 255, 255), 0.16)
+		t.shade = blend(t.glass, rgb(0, 0, 0), 0.24)
+	} else {
+		t.glass = blend(t.cardBG, t.bg, 0.55)
+		t.rim = blend(t.glass, rgb(255, 255, 255), 0.85)
+		t.shade = blend(t.glass, t.text, 0.07)
+	}
 	return t
 }
 
@@ -660,6 +709,19 @@ func scaleDPI(v int32, dpi uint32) int32 {
 
 // —— 日志窗口 ——
 
+// uiView 是卡片区当前显示的视图。
+//
+// 用一个枚举而不是三个互斥布尔：切换时只改一处，也不会出现「概览和站点同时打开」
+// 这种无效状态；绘制、命中与快照都从这里取同一个答案。
+type uiView int
+
+const (
+	uiViewLog      uiView = iota // 运行日志：过滤框 + 日志区
+	uiViewOverview               // 概览（Dashboard，默认视图）
+	uiViewSites                  // 自定义站点面板
+	uiViewProbe                  // 域名诊断面板
+)
+
 // windowStatus 是顶部状态条要展示的内容。
 //
 // 状态条由窗口自己绘制（不是 STATIC 控件）：状态点与状态词要按健康度变色，
@@ -686,16 +748,23 @@ type logWindow struct {
 	onlyWarn  bool    // 「只看警告」是否开启
 	emptyHint bool    // 日志控件里当前只有「暂无日志」提示（第一条真实日志来了要整体重画）
 	toastMsg  uiToast // 当前轻量反馈（零值 = 没有）
-	// sitesOpen 表示卡片区正显示「自定义站点」面板（false = 日志）。
-	// sites 是面板里的行；两者一起参与几何计算（见 panelSnapshot）。
-	sitesOpen bool
-	sites     []uiSite
+	// view 是卡片区当前显示的视图（概览 / 日志 / 站点 / 诊断）。
+	// 以前用三个互斥布尔表达，切换时要记得同时清另外两个；现在只有一个值，
+	// 不可能出现「两个面板同时打开」这种无效状态。
+	view uiView
+	// —— 概览的实时吞吐图 ——
+	// 每次状态轮询（约 3 秒）按流量差值算一个采样点，保留最近 uiTrafficPoints 个。
+	traffic        []uiTrafficSample
+	lastTrafficIn  int64
+	lastTrafficOut int64
+	lastTrafficAt  time.Time
+	// sites 是站点面板里的行；与 view 一起参与几何计算（见 panelSnapshot）。
+	sites []uiSite
 	// sitesBusy 表示站点增删正在后台执行（改配置 + 重建规则可能要拉一次 hosts）。
 	sitesBusy bool
 	// —— 域名诊断面板 ——
-	// probeOpen 表示卡片区正显示诊断面板（与 sitesOpen 互斥）；probeBusy 表示
-	// 后台诊断还没回来；probeTarget 是这次诊断的域名，probeResult / probeErr 是结果。
-	probeOpen   bool
+	// probeBusy 表示后台诊断还没回来；probeTarget 是这次诊断的域名，
+	// probeResult / probeErr 是结果。
 	probeBusy   bool
 	probeTarget string
 	probeResult *selfcheck.Row
@@ -709,6 +778,7 @@ type logWindow struct {
 	pauseBusy bool
 	font      uintptr
 	fontTitle uintptr
+	fontStat  uintptr // 概览统计块的数字（比正文大，用于一眼读数）
 	theme     uiTheme
 	// 深/浅两套配色在创建窗口时就把画刷准备好：切换主题时整套替换，
 	// 不新建也不删除 GDI 对象（因此反复切换也不会泄漏）。
@@ -738,7 +808,7 @@ type uiToast struct {
 	Until time.Time
 }
 
-var lw = &logWindow{ready: make(chan struct{})}
+var lw = &logWindow{ready: make(chan struct{}), view: uiViewOverview}
 
 // logDisplay 返回日志窗口的显示层（没有界面的平台返回 nil，见 window_other.go）。
 func logDisplay() logSink { return lw }
@@ -781,7 +851,18 @@ func (w *logWindow) recentText(n int) string {
 	return b.String()
 }
 
-// addLines 追加显示行，并维持总长度上限（超出后从头丢，按整行丢弃）。
+// recentLines 返回最近 n 行（概览的「最近活动」用）；n <= 0 表示全部。
+func (w *logWindow) recentLines(n int) []logLine {
+	w.mu.Lock()
+	lines := append([]logLine(nil), w.lines...)
+	w.mu.Unlock()
+	if n > 0 && len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return lines
+}
+
+// addLines 追加显示行，并维持总长度上限（超出后从头丢弃，按整行丢弃）。
 // 窗口还没创建时只攒在缓冲里，创建后由 renderAll 按样式回填。
 func (w *logWindow) addLines(lines []logLine) {
 	if len(lines) == 0 {
@@ -803,8 +884,13 @@ func (w *logWindow) addLines(lines []logLine) {
 		w.lines = rest
 	}
 	edit, theme, emptyHint := w.edit, w.theme, w.emptyHint
+	overview, hwnd := w.view == uiViewOverview, w.hwnd
 	w.mu.Unlock()
 
+	if overview && hwnd != 0 {
+		// 概览的「最近活动」直接读日志缓冲：新日志到了要重画一次。
+		procInvalidateRect.Call(uintptr(hwnd), 0, 0)
+	}
 	if edit == 0 {
 		return // 窗口还没起来：内容已在缓冲里，创建后回填
 	}
@@ -952,7 +1038,31 @@ func initEditColors(edit windows.Handle, theme uiTheme) {
 
 // setStatus 更新顶部状态条（窗口未就绪时先记下，创建后回填）。
 func (w *logWindow) setStatus(st windowStatus) {
+	now := time.Now()
 	w.mu.Lock()
+	// 采样与「状态是否变化」解耦：即使展示文本没变，也要按固定间隔推进吞吐图。
+	// 第一次只记基线（差值没有意义）；之后按实际经过的秒数折算成字节/秒。
+	if !w.lastTrafficAt.IsZero() {
+		if sec := now.Sub(w.lastTrafficAt).Seconds(); sec >= 0.5 {
+			down := st.BytesIn - w.lastTrafficIn
+			up := st.BytesOut - w.lastTrafficOut
+			if down < 0 {
+				down = 0 // 进程重启或计数复位：不要把负数画进图里
+			}
+			if up < 0 {
+				up = 0
+			}
+			w.traffic = append(w.traffic, uiTrafficSample{
+				Down: int64(float64(down) / sec),
+				Up:   int64(float64(up) / sec),
+			})
+			if extra := len(w.traffic) - uiTrafficPoints; extra > 0 {
+				w.traffic = append([]uiTrafficSample(nil), w.traffic[extra:]...)
+			}
+		}
+	}
+	w.lastTrafficIn, w.lastTrafficOut, w.lastTrafficAt = st.BytesIn, st.BytesOut, now
+
 	if w.status.key() == st.key() {
 		w.mu.Unlock()
 		return
@@ -970,6 +1080,13 @@ func (w *logWindow) statusSnapshot() windowStatus {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.status
+}
+
+// trafficSnapshot 取实时吞吐采样的副本（绘制在锁外进行，避免拉长窗口锁的持有时间）。
+func (w *logWindow) trafficSnapshot() []uiTrafficSample {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]uiTrafficSample(nil), w.traffic...)
 }
 
 func (w *logWindow) handle() windows.Handle {
@@ -1005,11 +1122,16 @@ func (w *logWindow) show() error {
 	w.mu.Lock()
 	wantMax := w.wantMax
 	w.mu.Unlock()
+	// SW_SHOW 只激活、不还原；最小化的窗口要再补一次 SW_RESTORE。
+	// 不直接用 SW_RESTORE：它会把用户手动最大化的窗口还原成普通大小。
 	cmd := uintptr(swShow)
 	if wantMax {
 		cmd = swShowMaximize
 	}
 	procShowWindow.Call(uintptr(h), cmd)
+	if iconic, _, _ := procIsIconic.Call(uintptr(h)); iconic != 0 {
+		procShowWindow.Call(uintptr(h), swRestore)
+	}
 	procSetForegroundWindow.Call(uintptr(h))
 	return nil
 }
@@ -1307,10 +1429,16 @@ func newSolidBrush(color uint32) uintptr {
 func buildBrushes(t uiTheme) uiTheme {
 	t.bgBrush = newSolidBrush(t.bg)
 	t.cardBrush = newSolidBrush(t.cardBG)
+	t.elevatedBrush = newSolidBrush(t.elevated)
+	t.accentBrush = newSolidBrush(t.accent)
 	t.okBrush = newSolidBrush(t.ok)
+	t.warnBrush = newSolidBrush(t.warn)
 	t.offBrush = newSolidBrush(t.off)
 	t.hoverBrush = newSolidBrush(t.hover)
 	t.inputBrush = newSolidBrush(t.input)
+	t.glassBrush = newSolidBrush(t.glass)
+	t.rimBrush = newSolidBrush(t.rim)
+	t.shadeBrush = newSolidBrush(t.shade)
 	t.hairlineBrush = newSolidBrush(t.hairline)
 	t.hairlinePen = newPen(t.hairline)
 	t.textPen = newPen(t.text)
@@ -1382,14 +1510,18 @@ func applyWindowChrome(hwnd windows.Handle, theme uiTheme) {
 func (w *logWindow) applyFont(dpi uint32) {
 	body := createUIFont(uiFontPT, fwNormal, dpi)
 	title := createUIFont(uiTitlePT, fwSemiBold, dpi)
+	stat := createUIFont(uiFontStatPT, fwSemiBold, dpi)
 	if body == 0 {
 		return
 	}
 	if title == 0 {
 		title = body
 	}
+	if stat == 0 {
+		stat = title
+	}
 	w.mu.Lock()
-	w.font, w.fontTitle, w.dpi = body, title, dpi
+	w.font, w.fontTitle, w.fontStat, w.dpi = body, title, stat, dpi
 	edit, filter, theme := w.edit, w.filter, w.theme
 	w.mu.Unlock()
 	if edit != 0 {
@@ -1493,11 +1625,12 @@ func (w *logWindow) probeEditHandle() windows.Handle {
 }
 
 // panelSnapshot 取卡片区面板的当前状态（打开与否、哪种面板、列表 / 诊断目标）。
-// 站点面板与诊断面板互斥；两者都关时返回零值（日志）。
+// 视图由单一的 uiView 决定，因此不可能同时出现站点与诊断面板；日志视图返回零值。
 func (w *logWindow) panelSnapshot() uiPanelState {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.probeOpen {
+	switch w.view {
+	case uiViewProbe:
 		p := uiPanelState{
 			Open: true, Kind: uiPanelProbe, ProbeHost: w.probeTarget, ProbeBusy: w.probeBusy,
 			ProbeActions: uiProbeActions(w.probeResult, w.probeBusy, w.probeErr, w.status.TodoN),
@@ -1506,11 +1639,13 @@ func (w *logWindow) panelSnapshot() uiPanelState {
 			p.ProbeVerdict = w.probeResult.Verdict.Word()
 		}
 		return p
-	}
-	if w.sitesOpen {
+	case uiViewSites:
 		return uiPanelState{Open: true, Kind: uiPanelSites, Sites: append([]uiSite(nil), w.sites...)}
+	case uiViewOverview:
+		return uiPanelState{Open: true, Kind: uiPanelOverview}
+	default:
+		return uiPanelState{}
 	}
-	return uiPanelState{}
 }
 
 // ensureLayout 返回当前几何；客户区尺寸、DPI 或状态项一变就重算。
@@ -1588,8 +1723,10 @@ func panelFingerprint(p uiPanelState) string {
 					b.WriteByte('!')
 				}
 			}
+		} else if p.Kind == uiPanelOverview {
+			b.WriteByte('o')
 		} else {
-			b.WriteByte('1')
+			b.WriteByte('s')
 		}
 	} else {
 		b.WriteByte('0')
@@ -1742,11 +1879,13 @@ func (w *logWindow) releaseFrame() {
 // 共享软件）也能拿到完整画面，而不是一片空白。
 func (w *logWindow) paintClient(hdc uintptr, client rectT) {
 	w.mu.Lock()
-	brush := w.theme.bgBrush
+	theme := w.theme
 	w.mu.Unlock()
-	if brush != 0 {
+	if theme.bgBrush != 0 {
 		// 客户区始终铺一层主题底色：自绘内容必须落在不透明像素上，颜色才可控、文字才清晰
-		procFillRect.Call(hdc, uintptr(unsafe.Pointer(&client)), brush)
+		procFillRect.Call(hdc, uintptr(unsafe.Pointer(&client)), theme.bgBrush)
+		// 底色之上再铺极淡的彩色光斑：玻璃卡片的半透明感来自「后面的底色不纯」。
+		paintAurora(hdc, theme, client)
 	}
 	w.paintContent(hdc, w.ensureLayout())
 }
@@ -1757,7 +1896,11 @@ func (w *logWindow) paintClient(hdc uintptr, client rectT) {
 // 否则会把它们盖住；而状态条文字在卡片之上，任何面板内容都不会压到它。
 func (w *logWindow) paintContent(hdc uintptr, l uiLayout) {
 	w.paintCard(hdc, l)
-	w.paintPanel(hdc, l)
+	if l.PanelOpen && l.PanelKind == uiPanelOverview {
+		w.paintOverview(hdc, l)
+	} else {
+		w.paintPanel(hdc, l)
+	}
 	w.paintHeader(hdc, l)
 }
 
@@ -1778,14 +1921,10 @@ func (w *logWindow) paintCard(hdc uintptr, l uiLayout) {
 		return
 	}
 	radius := scaleDPI(uiRadiusDIP, dpi)
-	// RoundRect 一次性完成「填底色 + 描边」，因此这里同时选入卡片画刷与发丝画笔
-	oldBrush, _, _ := procSelectObject.Call(hdc, theme.cardBrush)
-	oldPen, _, _ := procSelectObject.Call(hdc, theme.hairlinePen)
-	procRoundRect.Call(hdc, uintptr(card.Left), uintptr(card.Top),
-		uintptr(card.Right), uintptr(card.Bottom),
-		uintptr(2*radius+2), uintptr(2*radius+2))
-	procSelectObject.Call(hdc, oldPen)
-	procSelectObject.Call(hdc, oldBrush)
+	// 主卡片也是玻璃：顶亮底暗 + 上沿高光 / 下沿暗边 + 发丝描边。
+	// RoundRect 的描边在子控件外侧（子控件区域被 WS_CLIPCHILDREN 挖掉），
+	// 圆角与内边距完全由这里的几何决定。
+	paintGlassCard(hdc, theme, card, radius, theme.cardBG, theme.cardBrush, false)
 
 	// 工具条与日志区之间的发丝线：让「过滤」和「内容」在视觉上分开
 	if sep := l.FilterSep; sep.Right > sep.Left && theme.hairlineBrush != 0 {
@@ -1817,6 +1956,529 @@ func drawRectOutline(hdc uintptr, r rectT, brush uintptr) {
 	}
 }
 
+// fillRoundRect 用给定画刷填一块圆角矩形；pen 为 0 表示不描边。
+func fillRoundRect(hdc uintptr, r rectT, radius int32, brush, pen uintptr) {
+	if hdc == 0 || brush == 0 || r.Right <= r.Left || r.Bottom <= r.Top {
+		return
+	}
+	if pen == 0 {
+		pen, _, _ = procGetStockObject.Call(nullPenId)
+	}
+	if radius < 0 {
+		radius = 0
+	}
+	oldBrush, _, _ := procSelectObject.Call(hdc, brush)
+	oldPen, _, _ := procSelectObject.Call(hdc, pen)
+	procRoundRect.Call(hdc, uintptr(r.Left), uintptr(r.Top),
+		uintptr(r.Right), uintptr(r.Bottom),
+		uintptr(2*radius+2), uintptr(2*radius+2))
+	procSelectObject.Call(hdc, oldPen)
+	procSelectObject.Call(hdc, oldBrush)
+}
+
+// —— Liquid Glass 材质 ——
+//
+// GDI 没有真正的半透明合成（AlphaBlend 只能整块贴图，逐像素做代价太高），
+// 这里用两个廉价但稳定的办法模拟玻璃：
+//
+//  1. 线性渐变：顶亮底暗，圆角裁剪用 Region，单次 GradientFill 完成；
+//  2. 软光斑：同一色相的低透明度圆一层层套起来，远看就是模糊的光晕。
+//
+// 所有颜色都由主题底色预混出来，不在绘制时做 alpha，因此文字对比度仍可精确预测。
+
+const gradientFillRectV = 1 // GRADIENT_FILL_RECT_V
+
+type triVertexT struct {
+	X, Y             int32
+	Red, Green, Blue uint16
+	Alpha            uint16
+}
+
+type gradientMeshT struct{ UpperLeft, LowerRight uint16 }
+
+func vertexColor(c uint32) (uint16, uint16, uint16) {
+	return uint16(c&0xFF) * 257, uint16((c>>8)&0xFF) * 257, uint16((c>>16)&0xFF) * 257
+}
+
+// fillRoundGradient 在圆角矩形内铺一层「顶→底」线性渐变。
+// 渐变不可用（极老系统）时直接返回：调用方已经用纯色铺过底，界面不会缺块。
+func fillRoundGradient(hdc uintptr, r rectT, radius int32, top, bottom uint32) {
+	if hdc == 0 || r.Right <= r.Left || r.Bottom <= r.Top || procGradientFill.Find() != nil {
+		return
+	}
+	if radius < 0 {
+		radius = 0
+	}
+	saved, _, _ := procSaveDC.Call(hdc)
+	rgn, _, _ := procCreateRoundRectRgn.Call(
+		uintptr(r.Left), uintptr(r.Top), uintptr(r.Right+1), uintptr(r.Bottom+1),
+		uintptr(2*radius+2), uintptr(2*radius+2))
+	if rgn == 0 {
+		procRestoreDC.Call(hdc, saved)
+		return // 切不出圆角就保留纯色底，不画方角的渐变
+	}
+	procSelectClipRgn.Call(hdc, rgn)
+	tr, tg, tb := vertexColor(top)
+	br, bg, bb := vertexColor(bottom)
+	verts := [2]triVertexT{
+		{X: r.Left, Y: r.Top, Red: tr, Green: tg, Blue: tb, Alpha: 0xFF00},
+		{X: r.Right, Y: r.Bottom, Red: br, Green: bg, Blue: bb, Alpha: 0xFF00},
+	}
+	mesh := gradientMeshT{UpperLeft: 0, LowerRight: 1}
+	procGradientFill.Call(hdc, uintptr(unsafe.Pointer(&verts[0])), 2,
+		uintptr(unsafe.Pointer(&mesh)), 1, gradientFillRectV)
+	// 先还原 DC 再删 Region：Region 仍被 DC 选中时删除属于未定义行为。
+	// SaveDC 失败（几乎不会）时不删，宁可留下一个句柄也不能动正在用的对象。
+	if restored, _, _ := procRestoreDC.Call(hdc, saved); restored != 0 {
+		procDeleteGDIObject.Call(rgn)
+	}
+}
+
+// fillGradient 是矩形版的线性渐变（顶部状态条用）。
+// 不改变 DC 的裁剪区与画笔，因此不需要 SaveDC/RestoreDC。
+func fillGradient(hdc uintptr, r rectT, top, bottom uint32) {
+	if hdc == 0 || r.Right <= r.Left || r.Bottom <= r.Top || procGradientFill.Find() != nil {
+		return
+	}
+	tr, tg, tb := vertexColor(top)
+	br, bg, bb := vertexColor(bottom)
+	verts := [2]triVertexT{
+		{X: r.Left, Y: r.Top, Red: tr, Green: tg, Blue: tb, Alpha: 0xFF00},
+		{X: r.Right, Y: r.Bottom, Red: br, Green: bg, Blue: bb, Alpha: 0xFF00},
+	}
+	mesh := gradientMeshT{UpperLeft: 0, LowerRight: 1}
+	procGradientFill.Call(hdc, uintptr(unsafe.Pointer(&verts[0])), 2,
+		uintptr(unsafe.Pointer(&mesh)), 1, gradientFillRectV)
+}
+
+// paintGlassCard 画一块玻璃卡片：纯色打底（渐变不可用时仍是完整卡片）→
+// 顶亮底暗的渐变 → 发丝描边 → 上沿高光与下沿暗边。
+//
+// hovered 为 true 时底色换成交互色，但高光/暗边保持同一套材质，
+// 因此悬停只是「亮了一点」，不会变成另一种控件。
+func paintGlassCard(hdc uintptr, theme uiTheme, r rectT, radius int32, base uint32, baseBrush uintptr, hovered bool) {
+	if hdc == 0 || r.Right <= r.Left || r.Bottom <= r.Top || baseBrush == 0 {
+		return
+	}
+	if hovered && theme.hoverBrush != 0 {
+		base, baseBrush = theme.hover, theme.hoverBrush
+	}
+	fillRoundRect(hdc, r, radius, baseBrush, 0)
+
+	// 渐变只铺在描边内侧 1 像素，避免把边框颜色盖掉。
+	inner := rectT{Left: r.Left + 1, Top: r.Top + 1, Right: r.Right - 1, Bottom: r.Bottom - 1}
+	if inner.Right > inner.Left && inner.Bottom > inner.Top {
+		top := blend(base, rgb(255, 255, 255), 0.07)
+		bottomA := 0.10
+		if !theme.dark {
+			// 浅色：顶部保持卡片本色（白上加白看不出来），只往下收一点点灰。
+			// 收得太多会让白卡片显脏，也会把弱化文字压到 3.5:1 以下。
+			top = base
+			bottomA = 0.05
+		}
+		bottom := blend(base, rgb(0, 0, 0), bottomA)
+		fillRoundGradient(hdc, inner, radius-1, top, bottom)
+	}
+
+	// 发丝描边：只在渐变的上面画 1 像素，边缘因此始终清楚。
+	if theme.hairlinePen != 0 && theme.nullBrush != 0 {
+		oldBrush, _, _ := procSelectObject.Call(hdc, theme.nullBrush)
+		oldPen, _, _ := procSelectObject.Call(hdc, theme.hairlinePen)
+		procRoundRect.Call(hdc, uintptr(r.Left), uintptr(r.Top),
+			uintptr(r.Right), uintptr(r.Bottom),
+			uintptr(2*radius+2), uintptr(2*radius+2))
+		procSelectObject.Call(hdc, oldPen)
+		procSelectObject.Call(hdc, oldBrush)
+	}
+
+	// 上沿高光 / 下沿暗边：两端缩进一个圆角，避免在弧线上出现硬头。
+	inset := radius
+	if inset*2 >= r.Right-r.Left {
+		inset = (r.Right - r.Left) / 4
+	}
+	if theme.rimBrush != 0 {
+		line := rectT{Left: r.Left + inset, Top: r.Top + 1, Right: r.Right - inset, Bottom: r.Top + 2}
+		if line.Right > line.Left {
+			procFillRect.Call(hdc, uintptr(unsafe.Pointer(&line)), theme.rimBrush)
+		}
+	}
+	if theme.shadeBrush != 0 {
+		line := rectT{Left: r.Left + inset, Top: r.Bottom - 2, Right: r.Right - inset, Bottom: r.Bottom - 1}
+		if line.Right > line.Left {
+			procFillRect.Call(hdc, uintptr(unsafe.Pointer(&line)), theme.shadeBrush)
+		}
+	}
+}
+
+// paintAurora 在窗口底上铺三团很淡的彩色光斑。玻璃卡片压在它上面，
+// 半透明感就来自「底色不是纯色」——没有光斑时，深色玻璃和普通深灰没有区别。
+//
+// 每团光用 rings 层同心椭圆模拟模糊：外层几乎等于底色，越往里混入越多强调色。
+func paintAurora(hdc uintptr, theme uiTheme, client rectT) {
+	if hdc == 0 || client.Right <= client.Left || client.Bottom <= client.Top {
+		return
+	}
+	w, h := client.Right-client.Left, client.Bottom-client.Top
+	strength := 0.10
+	if !theme.dark {
+		strength = 0.06
+	}
+	blobs := []struct {
+		cx, cy, rx, ry int32
+		tint           uint32
+		a              float64
+	}{
+		{client.Left + w/7, client.Top + h/6, w * 55 / 100, h * 70 / 100, theme.accent, strength},
+		{client.Left + w*6/7, client.Top + h*4/5, w * 60 / 100, h * 75 / 100, theme.ok, strength * 0.7},
+		{client.Left + w/2, client.Top + h/2, w * 45 / 100, h * 55 / 100, theme.accent, strength * 0.45},
+	}
+	oldBrush, _, _ := procSelectObject.Call(hdc, theme.bgBrush)
+	oldPen, _, _ := procSelectObject.Call(hdc, theme.nullPen)
+	defer func() {
+		procSelectObject.Call(hdc, oldPen)
+		procSelectObject.Call(hdc, oldBrush)
+	}()
+
+	const rings = 9
+	for _, b := range blobs {
+		if b.rx <= 0 || b.ry <= 0 {
+			continue
+		}
+		for i := rings; i >= 1; i-- {
+			// 外层 (i=rings) 几乎透明，内层 (i=1) 达到设定强度。
+			a := b.a * float64(rings-i+1) / float64(rings)
+			brush := newSolidBrush(blend(theme.bg, b.tint, a))
+			if brush == 0 {
+				continue
+			}
+			rx, ry := b.rx*int32(i)/rings, b.ry*int32(i)/rings
+			procSelectObject.Call(hdc, brush)
+			procEllipse.Call(hdc, uintptr(b.cx-rx), uintptr(b.cy-ry),
+				uintptr(b.cx+rx), uintptr(b.cy+ry))
+			procSelectObject.Call(hdc, oldBrush)
+			procDeleteGDIObject.Call(brush)
+		}
+	}
+}
+
+// serviceLabel 把服务组 id 变成界面上的名字；未知 id 原样显示（配置里可能有新组）。
+func serviceLabel(id string) string {
+	switch id {
+	case "steam":
+		return "Steam"
+	case "github":
+		return "GitHub"
+	default:
+		return id
+	}
+}
+
+// paintOverview 画概览（Dashboard）：四块统计卡 + 实时吞吐图 + 服务列表 + 最近活动。
+//
+// 数据都从当前状态/日志缓冲现取，几何只提供矩形——数值每秒都在变，不能缓存进布局。
+func (w *logWindow) paintOverview(hdc uintptr, l uiLayout) {
+	if hdc == 0 {
+		return
+	}
+	w.mu.Lock()
+	theme, font, titleFont, statFont, dpi := w.theme, w.font, w.fontTitle, w.fontStat, w.dpi
+	status, hoverID := w.status, w.hoverID
+	w.mu.Unlock()
+	if font == 0 || len(l.Stats) == 0 {
+		return
+	}
+	if titleFont == 0 {
+		titleFont = font
+	}
+	if statFont == 0 {
+		statFont = titleFont
+	}
+	procSetBkMode.Call(hdc, bkTransparent)
+
+	radius := scaleDPI(uiTileRadiusDIP, dpi)
+	pad := scaleDPI(12, dpi)
+	smallH := scaleDPI(16, dpi)
+
+	// —— 统计卡 ——
+	total := status.BytesIn + status.BytesOut
+	if total <= 0 {
+		total = 1
+	}
+	activeFrac := float64(status.ActiveTunnels) / 20
+	if activeFrac > 1 {
+		activeFrac = 1
+	}
+	levelFrac := 0.0
+	switch status.Level {
+	case stateOK:
+		levelFrac = 1
+	case stateDegraded:
+		levelFrac = 0.55
+	}
+	runSub := "服务未启动"
+	if status.State != "" {
+		runSub = status.State
+	}
+	if status.UptimeSec > 0 {
+		runSub = "已运行 " + humanUptime(status.UptimeSec)
+	}
+	listen := status.Listen
+	if listen == "" {
+		listen = "本地代理未就绪"
+	}
+	values := []struct {
+		label string
+		value string
+		sub   string
+		color uint32
+		frac  float64
+	}{
+		{"运行状态", status.State, runSub, theme.stateColor(status.Level), levelFrac},
+		{"活跃隧道", strconv.FormatInt(status.ActiveTunnels, 10), listen, theme.text, activeFrac},
+		{"总下行", humanBytes(status.BytesIn), "本次运行", theme.accent, float64(status.BytesIn) / float64(total)},
+		{"总上行", humanBytes(status.BytesOut), "本次运行", theme.ok, float64(status.BytesOut) / float64(total)},
+	}
+	for i, r := range l.Stats {
+		if i >= len(values) {
+			break
+		}
+		v := values[i]
+		// 每块统计卡都是一片小玻璃：顶亮底暗 + 发丝描边，深处也能看出独立层次。
+		paintGlassCard(hdc, theme, r, radius, theme.elevated, theme.elevatedBrush, false)
+
+		// 矮卡片先保数字：说明与进度条是锦上添花，不能挤到数字。
+		h := r.Bottom - r.Top
+		showSub := h >= scaleDPI(78, dpi)
+		showBar := h >= scaleDPI(72, dpi)
+
+		procSelectObject.Call(hdc, font)
+		procSetTextColor.Call(hdc, uintptr(theme.faint))
+		labelY := r.Top + pad + smallH/2
+		drawTextLine(hdc, v.label, r.Left+pad, labelY, r.Right-r.Left-2*pad, dtLeft)
+
+		valueBottom := r.Bottom - pad
+		if showSub {
+			valueBottom -= smallH
+		}
+		if showBar {
+			valueBottom -= scaleDPI(10, dpi)
+		}
+		valueCY := (labelY + smallH/2 + valueBottom) / 2
+		procSelectObject.Call(hdc, statFont)
+		procSetTextColor.Call(hdc, uintptr(v.color))
+		drawTextLine(hdc, v.value, r.Left+pad, valueCY, r.Right-r.Left-2*pad, dtLeft)
+
+		procSelectObject.Call(hdc, font)
+		if showSub {
+			procSetTextColor.Call(hdc, uintptr(theme.muted))
+			drawTextLine(hdc, v.sub, r.Left+pad, r.Bottom-pad-smallH/2,
+				r.Right-r.Left-2*pad, dtLeft)
+		}
+		if !showBar {
+			continue
+		}
+		// 进度条：只表达比例，不承担文字；轨道用发丝线，填充按卡片语义取色。
+		bar := rectT{Left: r.Left + pad, Top: r.Bottom - scaleDPI(10, dpi),
+			Right: r.Right - pad, Bottom: r.Bottom - scaleDPI(6, dpi)}
+		fillRoundRect(hdc, bar, scaleDPI(2, dpi), theme.hairlineBrush, 0)
+		if v.frac > 0 && v.frac <= 1 && bar.Right > bar.Left {
+			fill := bar
+			fill.Right = bar.Left + int32(float64(bar.Right-bar.Left)*v.frac)
+			brush := theme.accentBrush
+			if i == 0 {
+				switch status.Level {
+				case stateOK:
+					brush = theme.okBrush
+				case stateDegraded:
+					brush = theme.warnBrush
+				default:
+					brush = theme.offBrush
+				}
+			}
+			if i == 3 {
+				brush = theme.okBrush
+			}
+			fillRoundRect(hdc, fill, scaleDPI(2, dpi), brush, 0)
+		}
+	}
+
+	// —— 实时吞吐图 ——
+	titleH := scaleDPI(uiChartTitleDIP, dpi)
+	if l.Chart.Right > l.Chart.Left {
+		chartHover := hoverID == uiIDChartCard
+		paintGlassCard(hdc, theme, l.Chart, radius, theme.elevated, theme.elevatedBrush, chartHover)
+		procSelectObject.Call(hdc, titleFont)
+		procSetTextColor.Call(hdc, uintptr(theme.text))
+		drawTextLine(hdc, "实时吞吐", l.Chart.Left+pad, l.Chart.Top+titleH/2,
+			l.Chart.Right-l.Chart.Left-2*pad, dtLeft)
+		// 图例靠右：↓ 下行（强调色）/ ↑ 上行（绿）。
+		procSelectObject.Call(hdc, font)
+		legend := "↓ 下行   ↑ 上行"
+		lw := textWidth(hdc, legend)
+		if lw > 0 {
+			procSetTextColor.Call(hdc, uintptr(theme.faint))
+			drawTextLine(hdc, legend, l.Chart.Right-pad-lw, l.Chart.Top+titleH/2, lw, dtLeft)
+		}
+		plot := l.ChartPlot
+		if plot.Right > plot.Left && plot.Bottom > plot.Top {
+			// 三条水平网格：只做刻度感，不画坐标轴文字（数值看统计卡）。
+			for i := 1; i <= 3; i++ {
+				y := plot.Top + int32(float64(plot.Bottom-plot.Top)*float64(i)/4)
+				line := rectT{Left: plot.Left, Top: y, Right: plot.Right, Bottom: y + 1}
+				procFillRect.Call(hdc, uintptr(unsafe.Pointer(&line)), theme.hairlineBrush)
+			}
+			traffic := w.trafficSnapshot()
+			if len(traffic) == 0 {
+				procSetTextColor.Call(hdc, uintptr(theme.faint))
+				drawTextInRect(hdc, "等待流量…", plot, dtCenter)
+			} else {
+				max := int64(1)
+				for _, s := range traffic {
+					if s.Down > max {
+						max = s.Down
+					}
+					if s.Up > max {
+						max = s.Up
+					}
+				}
+				slot := (plot.Right - plot.Left) / int32(uiTrafficPoints)
+				if slot < 3 {
+					slot = 3
+				}
+				barW := slot/2 - 1
+				if barW < 2 {
+					barW = 2
+				}
+				start := int32(uiTrafficPoints) - int32(len(traffic))
+				if start < 0 {
+					start = 0
+				}
+				plotH := plot.Bottom - plot.Top
+				for i, s := range traffic {
+					x := plot.Left + (start+int32(i))*slot
+					if x+2*barW+1 > plot.Right {
+						break
+					}
+					dh := int32(float64(s.Down) / float64(max) * float64(plotH))
+					uh := int32(float64(s.Up) / float64(max) * float64(plotH))
+					if s.Down > 0 && dh < 1 {
+						dh = 1
+					}
+					if s.Up > 0 && uh < 1 {
+						uh = 1
+					}
+					if dh > 0 {
+						bar := rectT{Left: x, Top: plot.Bottom - dh, Right: x + barW, Bottom: plot.Bottom}
+						fillRoundRect(hdc, bar, scaleDPI(1, dpi), theme.accentBrush, 0)
+					}
+					if uh > 0 {
+						bar := rectT{Left: x + barW + 1, Top: plot.Bottom - uh,
+							Right: x + 2*barW + 1, Bottom: plot.Bottom}
+						fillRoundRect(hdc, bar, scaleDPI(1, dpi), theme.okBrush, 0)
+					}
+				}
+			}
+		}
+	}
+
+	// —— 右侧：加速模式与服务组 ——
+	if l.DashAside.Right > l.DashAside.Left {
+		paintGlassCard(hdc, theme, l.DashAside, radius, theme.elevated, theme.elevatedBrush,
+			hoverID == uiIDServiceCard)
+		procSelectObject.Call(hdc, titleFont)
+		procSetTextColor.Call(hdc, uintptr(theme.text))
+		drawTextLine(hdc, "加速服务", l.DashAside.Left+pad, l.DashAside.Top+titleH/2,
+			l.DashAside.Right-l.DashAside.Left-2*pad, dtLeft)
+
+		rowH := scaleDPI(22, dpi)
+		cy := l.DashAside.Top + titleH + rowH/2
+		dot := scaleDPI(4, dpi)
+		drawRow := func(label string, on bool) {
+			if cy+rowH/2 > l.DashAside.Bottom {
+				return
+			}
+			brush := theme.offBrush
+			if on {
+				brush = theme.okBrush
+			}
+			procSelectObject.Call(hdc, brush)
+			procEllipse.Call(hdc, uintptr(l.DashAside.Left+pad), uintptr(cy-dot),
+				uintptr(l.DashAside.Left+pad+2*dot), uintptr(cy+dot))
+			procSelectObject.Call(hdc, font)
+			procSetTextColor.Call(hdc, uintptr(theme.text))
+			tx := l.DashAside.Left + pad + 2*dot + scaleDPI(8, dpi)
+			drawTextLine(hdc, label, tx, cy, l.DashAside.Right-tx-pad, dtLeft)
+			cy += rowH
+		}
+		for _, it := range modeItems(status.Items) {
+			drawRow(it.Label, it.On)
+		}
+		// 分隔线 + 服务组标题
+		if cy+rowH <= l.DashAside.Bottom {
+			line := rectT{Left: l.DashAside.Left + pad, Top: cy - rowH/2,
+				Right: l.DashAside.Right - pad, Bottom: cy - rowH/2 + 1}
+			procFillRect.Call(hdc, uintptr(unsafe.Pointer(&line)), theme.hairlineBrush)
+			cy += scaleDPI(4, dpi)
+			procSelectObject.Call(hdc, font)
+			procSetTextColor.Call(hdc, uintptr(theme.faint))
+			drawTextLine(hdc, "服务组", l.DashAside.Left+pad, cy, l.DashAside.Right-l.DashAside.Left-2*pad, dtLeft)
+			cy += scaleDPI(20, dpi)
+		}
+		if len(status.Services) == 0 {
+			procSelectObject.Call(hdc, font)
+			procSetTextColor.Call(hdc, uintptr(theme.faint))
+			drawTextLine(hdc, "暂无启用服务", l.DashAside.Left+pad, cy,
+				l.DashAside.Right-l.DashAside.Left-2*pad, dtLeft)
+		} else {
+			for _, id := range status.Services {
+				drawRow(serviceLabel(id), true)
+			}
+		}
+	}
+
+	// —— 底部：最近活动 ——
+	if l.DashActivity.Right > l.DashActivity.Left {
+		paintGlassCard(hdc, theme, l.DashActivity, radius, theme.elevated, theme.elevatedBrush,
+			hoverID == uiIDActivityCard)
+		procSelectObject.Call(hdc, titleFont)
+		procSetTextColor.Call(hdc, uintptr(theme.text))
+		drawTextLine(hdc, "最近活动", l.DashActivity.Left+pad, l.DashActivity.Top+titleH/2,
+			l.DashActivity.Right-l.DashActivity.Left-2*pad, dtLeft)
+		procSelectObject.Call(hdc, font)
+		more := "查看日志 →"
+		if mw := textWidth(hdc, more); mw > 0 {
+			procSetTextColor.Call(hdc, uintptr(theme.faint))
+			drawTextLine(hdc, more, l.DashActivity.Right-pad-mw, l.DashActivity.Top+titleH/2, mw, dtLeft)
+		}
+		lines := w.recentLines(3)
+		if len(lines) == 0 {
+			procSetTextColor.Call(hdc, uintptr(theme.faint))
+			drawTextLine(hdc, "暂无日志", l.DashActivity.Left+pad, l.DashActivity.Top+titleH+scaleDPI(12, dpi),
+				l.DashActivity.Right-l.DashActivity.Left-2*pad, dtLeft)
+		} else {
+			y := l.DashActivity.Top + titleH + scaleDPI(12, dpi)
+			step := scaleDPI(20, dpi)
+			for _, ln := range lines {
+				if y+step/2 > l.DashActivity.Bottom {
+					break
+				}
+				text, style := ln.plain(), styleText
+				if len(ln.Spans) > 0 {
+					style = ln.Spans[0].Style
+				}
+				if strings.TrimSpace(text) == "" {
+					y += step
+					continue
+				}
+				procSetTextColor.Call(hdc, uintptr(theme.styleColor(style)))
+				drawTextLine(hdc, text, l.DashActivity.Left+pad, y,
+					l.DashActivity.Right-l.DashActivity.Left-2*pad, dtLeft)
+				y += step
+			}
+		}
+	}
+}
+
 // paintHeader 在任意 DC 上绘制顶部状态条与自绘控件（几何来自 uiLayout，与命中判定同源）。
 // 与窗口无关（只用 hdc 与几何），因此单测可以画到内存 DC 上逐像素检查。
 //
@@ -1828,7 +2490,7 @@ func (w *logWindow) paintHeader(hdc uintptr, l uiLayout) {
 	font, titleFont := w.font, w.fontTitle
 	status, icon := w.status, w.icon
 	onlyWarn, selfTesting := w.onlyWarn, w.selfTesting
-	sitesOpen, probeOpen, probeBusy := w.sitesOpen, w.probeOpen, w.probeBusy
+	view, probeBusy := w.view, w.probeBusy
 	focusID, keyFocus := w.focusID, w.keyFocus
 	w.mu.Unlock()
 	toast := w.activeToast() // 已过期/被清掉的提示按「没有」处理
@@ -1837,6 +2499,15 @@ func (w *logWindow) paintHeader(hdc uintptr, l uiLayout) {
 		return
 	}
 	procSetBkMode.Call(hdc, bkTransparent)
+
+	// 顶部是一条极薄的玻璃条：上沿略亮，向下融进窗口底。它不抢文字，
+	// 只是让状态区与下面的卡片属于同一套材质语言。
+	pad := scaleDPI(uiPadDIP, dpi)
+	headH := scaleDPI(uiHeaderDIP, dpi)
+	if l.Card.Right > pad {
+		strip := rectT{Left: pad, Top: 0, Right: l.Card.Right, Bottom: headH}
+		fillGradient(hdc, strip, blend(theme.bg, theme.cardBG, 0.45), theme.bg)
+	}
 
 	// 品牌区：小图标 + 标题
 	if icon != 0 {
@@ -1860,9 +2531,9 @@ func (w *logWindow) paintHeader(hdc uintptr, l uiLayout) {
 	// 自绘控件：开关胶囊 + 动作按钮 + 只看警告（绘制顺序即 Regions 顺序）
 	procSelectObject.Call(hdc, font)
 	// 站点面板的「添加」在输入框为空时只是「不可用」：弱化显示，点了仍会说明原因。
-	addDim := sitesOpen && w.siteInputText() == ""
+	addDim := view == uiViewSites && w.siteInputText() == ""
 	// 诊断面板同理：输入框为空时不把「诊断」藏起来，只是弱化；诊断中也不可重复点。
-	runDim := probeOpen && (probeBusy || w.probeInputText() == "")
+	runDim := view == uiViewProbe && (probeBusy || w.probeInputText() == "")
 	for _, r := range l.Regions {
 		// 站点面板每行的「反代」胶囊自带状态（几何层已经算好）；其余胶囊看状态条。
 		on := r.On
@@ -1871,10 +2542,14 @@ func (w *logWindow) paintHeader(hdc uintptr, l uiLayout) {
 			on = onlyWarn
 		case r.ID == uiIDSelfTest:
 			on = selfTesting // 自检进行中：让按钮保持「按下」的样子
+		case r.ID == uiIDOverview:
+			on = view == uiViewOverview
+		case r.ID == uiIDLogView:
+			on = view == uiViewLog
 		case r.ID == uiIDSites:
-			on = sitesOpen // 面板打开时按钮保持选中态（再点一次回到日志）
+			on = view == uiViewSites // 标签在对应视图里保持选中态（再点一次回到日志）
 		case r.ID == uiIDProbe:
-			on = probeOpen
+			on = view == uiViewProbe
 		case r.Kind == uiChip && !strings.HasPrefix(r.ID, uiSiteMITMPrefix):
 			on = status.onOf(r.ID)
 		}
@@ -1896,8 +2571,6 @@ func (w *logWindow) paintHeader(hdc uintptr, l uiLayout) {
 	}
 
 	// 状态条与卡片之间的发丝分隔线：左右与日志卡片对齐，形成统一的栅格
-	pad := scaleDPI(uiPadDIP, dpi)
-	headH := scaleDPI(uiHeaderDIP, dpi)
 	if theme.hairlineBrush != 0 {
 		line := rectT{Left: pad, Top: headH - 1, Right: l.Card.Right - 1, Bottom: headH}
 		if line.Right > line.Left {
@@ -1931,10 +2604,17 @@ func (w *logWindow) paintPanel(hdc uintptr, l uiLayout) {
 	// 行反馈：鼠标停在这一行的「反代」或「删除」上时，整行铺一层交互底色——
 	// 让人看出这两个控件属于同一行，而不是悬空在文字右边。底色在胶囊与按钮之前画
 	// （见 paintContent 的顺序），因此不会盖住它们自己的悬停态。
+	// 用圆角而不是直角：与胶囊、卡片同一套 Liquid Glass 形状语言。
 	if theme.hoverBrush != 0 {
+		rowRadius := scaleDPI(8, dpi)
 		for _, row := range l.SiteRows {
 			if hoverID == uiSiteDelID(row.Pattern) || hoverID == uiSiteMITMID(row.Pattern) {
-				procFillRect.Call(hdc, uintptr(unsafe.Pointer(&row.Rect)), theme.hoverBrush)
+				r := row.Rect
+				r.Left += 2
+				r.Right -= 2
+				r.Top++
+				r.Bottom--
+				fillRoundRect(hdc, r, rowRadius, theme.hoverBrush, 0)
 			}
 		}
 	}

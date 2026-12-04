@@ -17,24 +17,29 @@ import (
 // 自绘控件的动作 id。
 // 命中判定、悬浮说明与动作分发共用这一组常量，避免在三处写错同一个字符串。
 const (
-	uiIDSys       = "sys"       // 系统代理开关
-	uiIDMITM      = "mitm"      // 无 SNI 反代开关
-	uiIDServices  = "services"  // 服务组菜单
-	uiIDSelfTest  = "selftest"  // 端到端自检
-	uiIDPause     = "pause"     // 一键暂停 / 恢复全部加速
-	uiIDTodo      = "todo"      // 待办菜单（只在有需要处理的事时出现）
-	uiIDLog       = "log"       // 日志菜单
-	uiIDConfig    = "config"    // 打开配置文件
-	uiIDClear     = "clear"     // 清空窗口日志（日志菜单里的一项）
-	uiIDOpenLog   = "openlog"   // 打开日志文件（日志菜单里的一项）
-	uiIDDiag      = "diag"      // 复制诊断信息（日志菜单里的一项）
-	uiIDCopyProxy = "copyproxy" // 复制本地代理地址（日志区右键菜单里的一项）
-	uiIDQuit      = "quit"      // 退出程序
-	uiIDOnlyWarn  = "onlywarn"  // 只看警告
-	uiIDSites     = "sites"     // 自定义站点面板（打开 / 回到日志）
-	uiIDSiteAdd   = "siteadd"   // 自定义站点面板里的「添加」
-	uiIDProbe     = "probe"     // 域名诊断面板（打开 / 回到日志）
-	uiIDProbeRun  = "proberun"  // 诊断面板里的「诊断」
+	uiIDSys          = "sys"          // 系统代理开关
+	uiIDMITM         = "mitm"         // 无 SNI 反代开关
+	uiIDServices     = "services"     // 服务组菜单
+	uiIDServiceCard  = "servicecard"  // 概览里的「加速服务」整卡（点开服务组菜单）
+	uiIDActivityCard = "activitycard" // 概览里的「最近活动」整卡（切到运行日志）
+	uiIDSelfTest     = "selftest"     // 端到端自检
+	uiIDPause        = "pause"        // 一键暂停 / 恢复全部加速
+	uiIDTodo         = "todo"         // 待办菜单（只在有需要处理的事时出现）
+	uiIDOverview     = "overview"     // 概览（Dashboard）标签
+	uiIDLogView      = "logview"      // 运行日志标签（查看实时日志）
+	uiIDChartCard    = "chartcard"    // 概览里的「实时吞吐」整卡（点开实时日志）
+	uiIDLog          = "log"          // 日志工具菜单（打开文件 / 复制诊断 / 清空）
+	uiIDConfig       = "config"       // 打开配置文件
+	uiIDClear        = "clear"        // 清空窗口日志（日志菜单里的一项）
+	uiIDOpenLog      = "openlog"      // 打开日志文件（日志菜单里的一项）
+	uiIDDiag         = "diag"         // 复制诊断信息（日志菜单里的一项）
+	uiIDCopyProxy    = "copyproxy"    // 复制本地代理地址（日志区右键菜单里的一项）
+	uiIDQuit         = "quit"         // 退出程序
+	uiIDOnlyWarn     = "onlywarn"     // 只看警告
+	uiIDSites        = "sites"        // 自定义站点面板（打开 / 回到日志）
+	uiIDSiteAdd      = "siteadd"      // 自定义站点面板里的「添加」
+	uiIDProbe        = "probe"        // 域名诊断面板（打开 / 回到日志）
+	uiIDProbeRun     = "proberun"     // 诊断面板里的「诊断」
 	// 诊断面板底部的下一步动作：诊断本身只读，这些按钮是用户明确点了才会改配置。
 	uiIDProbeCopy   = "probecopy"   // 复制这次诊断的结果与建议
 	uiIDProbeAdd    = "probeadd"    // 把诊断目标加入自定义站点

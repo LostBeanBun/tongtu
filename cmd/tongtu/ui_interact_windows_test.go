@@ -312,9 +312,10 @@ func useFakeActions(t *testing.T, f *fakeActions) {
 			return !lw.sitesBusy
 		})
 		lw.mu.Lock()
-		lw.sitesOpen, lw.sites = false, nil
-		lw.probeOpen, lw.probeBusy = false, false
+		lw.view, lw.sites = uiViewLog, nil
+		lw.probeBusy = false
 		lw.probeResult, lw.probeErr, lw.probeTarget = nil, "", ""
+		// 界面测试的起点是日志视图（见 TestMain）。
 		lw.mu.Unlock()
 		lw.layout()
 	})
@@ -853,6 +854,7 @@ func TestOnlyWarnButtonFiltersLog(t *testing.T) {
 	}
 	setStatusForInteraction(false, false)
 	useFakeActions(t, &fakeActions{})
+	lw.showLogView() // 默认在概览，先切到日志视图（「只看警告」在日志工具条里）
 	lw.setOnlyWarn(false)
 	_, _ = lw.Write([]byte("普通信息一行\n"))
 	emitWarnLog(t, "接管系统代理失败")
@@ -885,6 +887,7 @@ func TestOnlyWarnWithNoMatchesShowsHint(t *testing.T) {
 	}
 	setStatusForInteraction(false, false)
 	useFakeActions(t, &fakeActions{})
+	lw.showLogView()
 	lw.clearLog()
 	lw.setOnlyWarn(false)
 	_, _ = lw.Write([]byte("只有普通信息\n"))
@@ -903,6 +906,7 @@ func TestFilterBoxDebounceAppliesFilter(t *testing.T) {
 	}
 	setStatusForInteraction(false, false)
 	useFakeActions(t, &fakeActions{})
+	lw.showLogView()
 	lw.setOnlyWarn(false)
 	filter := lw.filterHandle()
 	if filter == 0 {
@@ -1287,7 +1291,7 @@ func TestSitesPanelToggle(t *testing.T) {
 	f := &fakeActions{sites: []uiSite{{Pattern: "huggingface.co", MITM: true}}}
 	useFakeActions(t, f)
 	lw.mu.Lock()
-	lw.sitesOpen, lw.sites = false, nil
+	lw.view, lw.sites = uiViewLog, nil
 	lw.mu.Unlock()
 
 	clickRegion(t, uiIDSites)
@@ -1326,7 +1330,7 @@ func TestSitesAddFromInput(t *testing.T) {
 	f := &fakeActions{}
 	useFakeActions(t, f)
 	lw.mu.Lock()
-	lw.sitesOpen, lw.sites = false, nil
+	lw.view, lw.sites = uiViewLog, nil
 	lw.mu.Unlock()
 
 	clickRegion(t, uiIDSites)
@@ -1367,7 +1371,7 @@ func TestSitesEnterKeyAdds(t *testing.T) {
 	f := &fakeActions{}
 	useFakeActions(t, f)
 	lw.mu.Lock()
-	lw.sitesOpen, lw.sites = false, nil
+	lw.view, lw.sites = uiViewLog, nil
 	lw.mu.Unlock()
 
 	clickRegion(t, uiIDSites)
@@ -1394,7 +1398,7 @@ func TestSitesAddEmptyInputWarns(t *testing.T) {
 	f := &fakeActions{}
 	useFakeActions(t, f)
 	lw.mu.Lock()
-	lw.sitesOpen, lw.sites = true, nil
+	lw.view, lw.sites = uiViewSites, nil
 	lw.mu.Unlock()
 	lw.setSiteInputText("")
 
@@ -1416,7 +1420,7 @@ func TestSitesDuplicateAddWarns(t *testing.T) {
 	f := &fakeActions{sites: []uiSite{{Pattern: "my.site.com"}}}
 	useFakeActions(t, f)
 	lw.mu.Lock()
-	lw.sitesOpen, lw.sites = true, []uiSite{{Pattern: "my.site.com"}}
+	lw.view, lw.sites = uiViewSites, []uiSite{{Pattern: "my.site.com"}}
 	lw.mu.Unlock()
 	lw.setSiteInputText("MY.SITE.COM")
 
@@ -1438,7 +1442,7 @@ func TestSitesRemoveRow(t *testing.T) {
 	f := &fakeActions{sites: []uiSite{{Pattern: "my.site.com"}}}
 	useFakeActions(t, f)
 	lw.mu.Lock()
-	lw.sitesOpen, lw.sites = true, []uiSite{{Pattern: "my.site.com"}}
+	lw.view, lw.sites = uiViewSites, []uiSite{{Pattern: "my.site.com"}}
 	lw.mu.Unlock()
 	lw.layout()
 
@@ -1463,7 +1467,7 @@ func TestSitesToggleMITM(t *testing.T) {
 	f := &fakeActions{sites: []uiSite{{Pattern: "my.site.com", MITM: false}}}
 	useFakeActions(t, f)
 	lw.mu.Lock()
-	lw.sitesOpen, lw.sites = true, []uiSite{{Pattern: "my.site.com", MITM: false}}
+	lw.view, lw.sites = uiViewSites, []uiSite{{Pattern: "my.site.com", MITM: false}}
 	lw.mu.Unlock()
 	lw.layout()
 
@@ -1500,7 +1504,7 @@ func TestSitesPanelIgnoresRepeatClicks(t *testing.T) {
 	f := &fakeActions{sites: []uiSite{{Pattern: "my.site.com"}}, siteGate: make(chan struct{})}
 	useFakeActions(t, f)
 	lw.mu.Lock()
-	lw.sitesOpen, lw.sites = true, []uiSite{{Pattern: "my.site.com"}}
+	lw.view, lw.sites = uiViewSites, []uiSite{{Pattern: "my.site.com"}}
 	lw.mu.Unlock()
 	lw.layout()
 	lw.setSiteInputText("other.site.com")
@@ -1535,7 +1539,7 @@ func TestSitesFailureReported(t *testing.T) {
 	f := &fakeActions{siteErr: errors.New("不是合法的域名")}
 	useFakeActions(t, f)
 	lw.mu.Lock()
-	lw.sitesOpen, lw.sites = true, nil
+	lw.view, lw.sites = uiViewSites, nil
 	lw.mu.Unlock()
 	lw.setSiteInputText("bad host")
 
@@ -1595,7 +1599,7 @@ func TestProbePanelToggleAndRun(t *testing.T) {
 	f := &fakeActions{probeRow: probeStatusRow()}
 	useFakeActions(t, f)
 	lw.mu.Lock()
-	lw.probeOpen, lw.sitesOpen = false, false
+	lw.view = uiViewLog
 	lw.mu.Unlock()
 	lw.layout()
 
@@ -1655,7 +1659,7 @@ func TestProbeActionsRunAfterFailure(t *testing.T) {
 	f := &fakeActions{probeRow: row}
 	useFakeActions(t, f)
 	lw.mu.Lock()
-	lw.probeOpen, lw.sitesOpen = true, false
+	lw.view = uiViewProbe
 	lw.mu.Unlock()
 	lw.layout()
 	lw.setProbeInputText("blocked.example")
@@ -1707,7 +1711,7 @@ func TestProbeCopyWithoutResult(t *testing.T) {
 	f := &fakeActions{}
 	useFakeActions(t, f)
 	lw.mu.Lock()
-	lw.probeOpen, lw.sitesOpen = true, false
+	lw.view = uiViewProbe
 	lw.probeResult, lw.probeErr, lw.probeBusy = nil, "", false
 	lw.mu.Unlock()
 	lw.layout()
@@ -1737,7 +1741,7 @@ func TestProbeEnterKeyRuns(t *testing.T) {
 	f := &fakeActions{probeRow: probeStatusRow()}
 	useFakeActions(t, f)
 	lw.mu.Lock()
-	lw.probeOpen, lw.sitesOpen = false, false
+	lw.view = uiViewLog
 	lw.mu.Unlock()
 	lw.layout()
 
@@ -1765,7 +1769,7 @@ func TestProbePanelExclusiveWithSites(t *testing.T) {
 	f := &fakeActions{sites: []uiSite{{Pattern: "my.site.com"}}, probeRow: probeStatusRow()}
 	useFakeActions(t, f)
 	lw.mu.Lock()
-	lw.probeOpen, lw.sitesOpen = false, false
+	lw.view = uiViewLog
 	lw.mu.Unlock()
 	lw.layout()
 
@@ -1779,7 +1783,7 @@ func TestProbePanelExclusiveWithSites(t *testing.T) {
 	waitFor(t, "切到诊断面板", func() bool {
 		lw.mu.Lock()
 		defer lw.mu.Unlock()
-		return lw.probeOpen && !lw.sitesOpen
+		return lw.view == uiViewProbe
 	})
 	if _, ok := lw.regionAtID(uiIDSiteAdd); ok {
 		t.Error("诊断面板打开时不该还有「添加」按钮")
@@ -1789,7 +1793,7 @@ func TestProbePanelExclusiveWithSites(t *testing.T) {
 	waitFor(t, "切回站点面板", func() bool {
 		lw.mu.Lock()
 		defer lw.mu.Unlock()
-		return lw.sitesOpen && !lw.probeOpen
+		return lw.view == uiViewSites
 	})
 	if _, ok := lw.regionAtID(uiIDProbeRun); ok {
 		t.Error("站点面板打开时不该还有「诊断」按钮")
@@ -1806,7 +1810,7 @@ func TestProbeBusyIgnored(t *testing.T) {
 	f := &fakeActions{probeGate: gate, probeRow: probeStatusRow()}
 	useFakeActions(t, f)
 	lw.mu.Lock()
-	lw.probeOpen, lw.sitesOpen = true, false
+	lw.view = uiViewProbe
 	lw.mu.Unlock()
 	lw.layout()
 	lw.setProbeInputText("github.com")
@@ -1842,7 +1846,7 @@ func TestProbeInputErrorsReported(t *testing.T) {
 	f := &fakeActions{probeRow: probeStatusRow()}
 	useFakeActions(t, f)
 	lw.mu.Lock()
-	lw.probeOpen, lw.sitesOpen = true, false
+	lw.view = uiViewProbe
 	lw.mu.Unlock()
 	lw.layout()
 
@@ -1866,6 +1870,50 @@ func TestProbeInputErrorsReported(t *testing.T) {
 	}
 }
 
+// —— 视图切换（概览 / 日志）——
+
+// TestWindowDefaultsToOverview 出厂默认停在概览（TestMain 改起点之前抓下的值）。
+func TestWindowDefaultsToOverview(t *testing.T) {
+	if !defaultOverviewOpen {
+		t.Error("窗口出厂默认应打开概览")
+	}
+}
+
+// TestOverviewLogViewSwitch 顶部标签在概览与日志之间来回切：
+// 概览下日志控件让位，切回日志后过滤框与日志区回来。
+func TestOverviewLogViewSwitch(t *testing.T) {
+	if err := showLogWindow(); err != nil {
+		t.Skipf("当前会话无法创建窗口: %v", err)
+	}
+	setStatusForInteraction(false, false)
+	useFakeActions(t, &fakeActions{})
+	lw.showLogView()
+
+	edit := lw.editHandle()
+	if edit == 0 {
+		t.Fatal("日志控件不可用")
+	}
+
+	clickRegion(t, uiIDOverview)
+	if p := lw.panelSnapshot(); !p.Open || p.Kind != uiPanelOverview {
+		t.Fatalf("点「概览」后应切到概览，实际 %+v", p)
+	}
+	if _, ok := lw.regionAtID(uiIDLogView); !ok {
+		t.Error("概览里仍应保留「日志」标签")
+	}
+	if vis, _, _ := procIsWindowVisible.Call(uintptr(edit)); vis != 0 {
+		t.Error("概览下日志控件应隐藏（卡片区换成了 Dashboard）")
+	}
+
+	clickRegion(t, uiIDLogView)
+	if p := lw.panelSnapshot(); p.Open {
+		t.Fatalf("点「日志」后应关闭概览，实际 %+v", p)
+	}
+	if vis, _, _ := procIsWindowVisible.Call(uintptr(edit)); vis == 0 {
+		t.Error("切回日志后日志控件应可见")
+	}
+}
+
 // TestProbeWithoutImplementation 当前实例没有 Probe 实现时，面板打开并说明原因，不 panic。
 func TestProbeWithoutImplementation(t *testing.T) {
 	if err := showLogWindow(); err != nil {
@@ -1880,12 +1928,12 @@ func TestProbeWithoutImplementation(t *testing.T) {
 	t.Cleanup(func() {
 		setWindowActionsHook(nil)
 		lw.mu.Lock()
-		lw.probeOpen = false
+		lw.view = uiViewLog
 		lw.mu.Unlock()
 		lw.layout()
 	})
 	lw.mu.Lock()
-	lw.probeOpen, lw.sitesOpen = false, false
+	lw.view = uiViewLog
 	lw.mu.Unlock()
 	lw.layout()
 
@@ -1893,7 +1941,7 @@ func TestProbeWithoutImplementation(t *testing.T) {
 	waitFor(t, "面板打开并说明不支持", func() bool {
 		lw.mu.Lock()
 		defer lw.mu.Unlock()
-		return lw.probeOpen && strings.Contains(lw.probeErr, "不支持诊断")
+		return lw.view == uiViewProbe && strings.Contains(lw.probeErr, "不支持诊断")
 	})
 	if got := toastText(); !strings.Contains(got, "不支持诊断") {
 		t.Errorf("应提示当前实例不支持诊断，实际 %q", got)

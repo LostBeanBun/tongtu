@@ -33,18 +33,20 @@ var errLastService = errors.New("至少要保留一个加速服务")
 // ready 在托盘菜单就绪后调用一次（可为 nil）；调用方据此确认「托盘真的可用」，
 // 之后才把界面从控制台窗口换成通途自己的窗口，避免既没有界面又没有托盘。
 // onWindow 为「显示/隐藏窗口」（可为 nil，表示当前平台没有独立窗口，菜单项不出现）。
+// onShow 为「显示窗口」（左键点托盘图标）：与菜单项不同，它只显示、不隐藏——
+// 点击托盘图标的预期是「把界面调出来」，而不是在已经打开时又把它收走。
 // onCheckUpdate 为「检查更新」（可为 nil）：调用方负责联网查询与弹框，托盘只转发点击。
 //
 // 注意：fyne.io/systray 的消息循环（创建托盘窗口并 GetMessage）必须始终运行在同一个
 // 操作系统线程上，否则 Windows 收不到鼠标事件——表现为「托盘图标可见，但左右键无反应」。
 // 这里用 LockOSThread 把本 goroutine 钉在其线程上，保证消息循环不会因 Go 调度迁移线程。
-func Run(a *app.App, onQuit func(), ready func(), onWindow func() error, onCheckUpdate func()) {
+func Run(a *app.App, onQuit func(), ready func(), onWindow func() error, onShow func() error, onCheckUpdate func()) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
 	done := make(chan struct{})
 	systray.Run(func() {
-		onReady(a, onQuit, done, onWindow, onCheckUpdate)
+		onReady(a, onQuit, done, onWindow, onShow, onCheckUpdate)
 		if ready != nil {
 			ready()
 		}
@@ -82,7 +84,7 @@ type pausePreset struct {
 	d    time.Duration
 }
 
-func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() error, onCheckUpdate func()) {
+func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() error, onShow func() error, onCheckUpdate func()) {
 	systray.SetTemplateIcon(icon.Template(), icon.Tray())
 	if runtime.GOOS != "darwin" {
 		systray.SetTitle("通途")
@@ -135,14 +137,21 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() erro
 
 	// —— 其它 ——
 	if onWindow != nil {
-		m.window = systray.AddMenuItem("显示/隐藏窗口", "显示或隐藏运行日志窗口（点窗口的 × 只隐藏窗口，不会退出程序）")
-		// 左键点托盘图标也能把窗口调出来（更符合托盘应用的习惯；右键仍是菜单）
-		systray.SetOnTapped(func() {
-			if err := onWindow(); err != nil {
-				// 用 goroutine 弹框，避免模态框卡住托盘的消息循环
-				go notifyError("通途", "显示/隐藏窗口失败：\n"+err.Error())
-			}
-		})
+		m.window = systray.AddMenuItem("显示/隐藏窗口", "显示或隐藏通途界面（点窗口的 × 只隐藏窗口，不会退出程序）")
+		// 左键点托盘图标只负责「把界面调出来」：窗口已经打开时也带到前台，
+		// 而不是又把它藏起来。隐藏仍可从菜单项或窗口的 × 完成。
+		show := onWindow
+		if onShow != nil {
+			show = onShow
+		}
+		if show != nil {
+			systray.SetOnTapped(func() {
+				if err := show(); err != nil {
+					// 用 goroutine 弹框，避免模态框卡住托盘的消息循环
+					go notifyError("通途", "显示界面失败：\n"+err.Error())
+				}
+			})
+		}
 	}
 	m.openCfg = systray.AddMenuItem("打开配置文件", "用记事本打开 config.yaml")
 	m.openDir = systray.AddMenuItem("打开配置目录", "在资源管理器中打开数据目录")

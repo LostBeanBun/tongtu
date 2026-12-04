@@ -99,6 +99,16 @@ type windowStatus struct {
 	// Paused 表示当前处于「一键暂停」（对外影响已撤回，进程还在跑）。
 	// 动作按钮上的标签因此在「暂停」与「恢复」之间切换。
 	Paused bool
+
+	// —— 概览（Dashboard）用的结构化数据 ——
+	// Detail 里的文字是给人读的一句话；概览的统计块与图表需要数值本身，
+	// 因此状态里同时带上这些原始字段（缺失时按 0 展示，不影响日志视图）。
+	UptimeSec     int64
+	ActiveTunnels int64
+	BytesIn       int64
+	BytesOut      int64
+	Listen        string
+	Services      []string
 }
 
 // windowStatusItem 是一个带状态点的开关项。
@@ -162,5 +172,19 @@ func (s windowStatus) key() string {
 	} else {
 		b.WriteByte('0')
 	}
+	// 概览的统计数字：流量每秒都在变，必须进指纹，否则 setStatus 会提前返回、
+	// 图表拿不到新的采样点。
+	b.WriteByte('|')
+	b.WriteString(strconv.FormatInt(s.UptimeSec, 10))
+	b.WriteByte('|')
+	b.WriteString(strconv.FormatInt(s.ActiveTunnels, 10))
+	b.WriteByte('|')
+	b.WriteString(strconv.FormatInt(s.BytesIn, 10))
+	b.WriteByte('|')
+	b.WriteString(strconv.FormatInt(s.BytesOut, 10))
+	b.WriteByte('|')
+	b.WriteString(s.Listen)
+	b.WriteByte('|')
+	b.WriteString(strings.Join(s.Services, ","))
 	return b.String()
 }

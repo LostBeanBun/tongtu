@@ -149,6 +149,25 @@ func TestPaletteContrast(t *testing.T) {
 	}
 }
 
+// TestPaletteGlassMaterial 玻璃材质必须「上亮下暗」：rim > glass > shade。
+// 这条约束保证 Liquid Glass 的立体感不是偶然的：换了配色也仍然成立。
+func TestPaletteGlassMaterial(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		th   uiTheme
+	}{{"深色", themeDark}, {"浅色", themeLight}} {
+		g, r, s := relLuminance(tc.th.glass), relLuminance(tc.th.rim), relLuminance(tc.th.shade)
+		if !(r > g && g > s) {
+			t.Errorf("%s 主题：玻璃明暗层次不对（rim=%.4f glass=%.4f shade=%.4f），要求 rim > glass > shade",
+				tc.name, r, g, s)
+		}
+		// 胶囊里的次要文字压在玻璃上，仍要能读。
+		if cr := contrastRatio(tc.th.muted, tc.th.glass); cr < 4.5 {
+			t.Errorf("%s 主题：胶囊次要文字对玻璃底的对比度 %.2f:1，要求 ≥4.5:1", tc.name, cr)
+		}
+	}
+}
+
 // TestPaletteHueHarmony 色调和谐：深浅两套是「同一个设计的两种明度」，不是两种风格。
 func TestPaletteHueHarmony(t *testing.T) {
 	// 语义色：深浅两套必须同色相（±8°），且深色那套更亮（压在暗底上才看得清）
@@ -186,6 +205,7 @@ func TestPaletteHueHarmony(t *testing.T) {
 		{"弱化文字", themeLight.faint, themeDark.faint},
 		{"悬停底色", themeLight.hover, themeDark.hover},
 		{"过滤框底色", themeLight.input, themeDark.input},
+		{"玻璃胶囊", themeLight.glass, themeDark.glass},
 	} {
 		for mode, c := range map[string]uint32{"浅色": n.light, "深色": n.dark} {
 			h, s := hueOf(c)
