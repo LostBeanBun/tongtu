@@ -79,11 +79,6 @@ jobs:
             goos: darwin
             goarch: arm64
             cgo: "1"
-          - name: macOS amd64
-            os: macos-latest
-            goos: darwin
-            goarch: amd64
-            cgo: "1"
           - name: Linux amd64
             os: ubuntu-latest
             goos: linux
