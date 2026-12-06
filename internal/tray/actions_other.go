@@ -5,7 +5,6 @@ package tray
 import (
 	"log"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"tongtu/internal/mitm"
@@ -20,13 +19,6 @@ func openPath(path string) error {
 }
 
 func openInNotepad(path string) error { return openPath(path) }
-
-func openLocation(path string) error {
-	if runtime.GOOS == "darwin" {
-		return exec.Command("open", "-R", path).Start()
-	}
-	return openPath(filepath.Dir(path))
-}
 
 func notifyError(title, msg string) {
 	log.Printf("[%s] %s", title, msg)

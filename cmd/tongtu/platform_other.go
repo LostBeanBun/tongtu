@@ -11,11 +11,6 @@ import (
 	"time"
 )
 
-func ensureConsole() bool {
-	_, err := os.Stdout.Stat()
-	return err == nil
-}
-
 func consoleAvailable() bool {
 	_, err := os.Stdout.Stat()
 	return err == nil

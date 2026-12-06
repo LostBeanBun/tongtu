@@ -17,28 +17,14 @@ const (
 	ctrlShutdownEvent = 6
 )
 
-const attachParentProcess = ^uintptr(0)
-
 var (
 	kernel32                  = windows.NewLazySystemDLL("kernel32.dll")
 	procSetConsoleCtrlHandler = kernel32.NewProc("SetConsoleCtrlHandler")
-	procAttachConsole         = kernel32.NewProc("AttachConsole")
 	procFreeConsole           = kernel32.NewProc("FreeConsole")
 	procGetConsoleProcessList = kernel32.NewProc("GetConsoleProcessList")
 	consoleClose              func()
 	consoleGone               atomic.Bool
 )
-
-func ensureConsole() bool {
-	if consoleAvailable() {
-		return true
-	}
-	if r, _, _ := procAttachConsole.Call(attachParentProcess); r == 0 {
-		return false
-	}
-	rebindStdHandles()
-	return consoleAvailable()
-}
 
 func consoleAvailable() bool {
 	if consoleGone.Load() {
@@ -55,22 +41,6 @@ func consoleAttached() bool {
 	var pids [2]uint32
 	r, _, _ := procGetConsoleProcessList.Call(uintptr(unsafe.Pointer(&pids[0])), 2)
 	return r > 0
-}
-
-func rebindStdHandles() {
-	if f, err := os.OpenFile("CONOUT$", os.O_WRONLY, 0); err == nil {
-		if _, err := os.Stdout.Stat(); err != nil {
-			os.Stdout = f
-		}
-		if _, err := os.Stderr.Stat(); err != nil {
-			os.Stderr = f
-		}
-	}
-	if f, err := os.OpenFile("CONIN$", os.O_RDONLY, 0); err == nil {
-		if _, err := os.Stdin.Stat(); err != nil {
-			os.Stdin = f
-		}
-	}
 }
 
 func detachConsole() bool {

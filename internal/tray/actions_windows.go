@@ -25,12 +25,6 @@ func openInNotepad(path string) error {
 	return exec.Command("notepad.exe", path).Start()
 }
 
-func openLocation(path string) error {
-	cmd := exec.Command("explorer", "/select,"+path)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	return cmd.Start()
-}
-
 // EnsureCert 确保根证书已安装；未安装时先询问用户。托盘菜单与窗口/面板的
 // 「无 SNI 反代」开关共用这一个入口，macOS 上询问走宿主注入的原生 NSAlert。
 func EnsureCert(dir string) (bool, error) {
