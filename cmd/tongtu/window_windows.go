@@ -100,10 +100,10 @@ var lw = &logWindow{ready: make(chan struct{})}
 
 func logDisplay() logSink                { return lw }
 func showLogWindow() error               { return lw.show() }
-func trayLeftClick() error               { return lw.show() } // 左键只显示，不隐藏（见 CHANGELOG）
+func trayLeftClick() error               { return toggleFlyout() }
 func prepareLogWindow() error            { return lw.ensure() }
 func toggleLogWindow() error             { return lw.toggle() }
-func setWindowStatus(st windowStatus)    { lw.setStatus(st) }
+func setWindowStatus(st windowStatus)    { lw.setStatus(st); setFlyoutStatus(st) }
 func scaleDPI(v int32, dpi uint32) int32 { return v * int32(dpi) / 96 }
 func utf16Ptr(s string) *uint16          { p, _ := windows.UTF16PtrFromString(s); return p }
 
