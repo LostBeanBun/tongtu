@@ -11,16 +11,16 @@ import (
 	"testing"
 )
 
-func readme(t *testing.T) string {
+func usageDoc(t *testing.T) string {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "USAGE.md"))
 	if err != nil {
-		t.Skipf("读不到 README.md（%v），跳过（只在本仓库内有效）", err)
+		t.Skipf("读不到 USAGE.md（%v），跳过（只在本仓库内有效）", err)
 	}
 	return string(raw)
 }
 
-func readmeSection(t *testing.T, doc, heading string) string {
+func docSection(t *testing.T, doc, heading string) string {
 	t.Helper()
 	lines := strings.Split(doc, "\n")
 	start := -1
@@ -31,7 +31,7 @@ func readmeSection(t *testing.T, doc, heading string) string {
 		}
 	}
 	if start < 0 {
-		t.Fatalf("README 里找不到标题 %q", heading)
+		t.Fatalf("USAGE.md 里找不到标题 %q", heading)
 	}
 	var b strings.Builder
 	for _, l := range lines[start+1:] {
@@ -44,9 +44,9 @@ func readmeSection(t *testing.T, doc, heading string) string {
 	return b.String()
 }
 
-func readmeYamlBlock(t *testing.T, doc, heading string) string {
+func docYamlBlock(t *testing.T, doc, heading string) string {
 	t.Helper()
-	sec := readmeSection(t, doc, heading)
+	sec := docSection(t, doc, heading)
 	const open = "```yaml"
 	i := strings.Index(sec, open)
 	if i < 0 {
@@ -62,20 +62,20 @@ func readmeYamlBlock(t *testing.T, doc, heading string) string {
 
 func TestContractConfigVersionPinned(t *testing.T) {
 	if CurrentVersion != 5 {
-		t.Errorf("CurrentVersion = %d，README 契约承诺的是 5；"+
-			"改配置版本属于破坏性变更，先改 README「1.0 兼容性承诺」并抬 major", CurrentVersion)
+		t.Errorf("CurrentVersion = %d，USAGE.md 契约承诺的是 5；"+
+			"改配置版本属于破坏性变更，先改 USAGE.md「1.0 兼容性承诺」并抬 major", CurrentVersion)
 	}
-	doc := readme(t)
-	sec := readmeSection(t, doc, "### 1.0 兼容性承诺（从 1.0.0 起）")
+	doc := usageDoc(t)
+	sec := docSection(t, doc, "### 1.0 兼容性承诺（从 1.0.0 起）")
 	m := regexp.MustCompile("`version: (\\d+)`").FindStringSubmatch(sec)
 	if m == nil {
-		t.Error("README 契约段里找不到 `version: N` 形式的承诺")
+		t.Error("USAGE.md 契约段里找不到 `version: N` 形式的承诺")
 	} else if got, err := strconv.Atoi(m[1]); err != nil || got != CurrentVersion {
-		t.Errorf("README 契约段写的是 version: %s，代码里 CurrentVersion = %d", m[1], CurrentVersion)
+		t.Errorf("USAGE.md 契约段写的是 version: %s，代码里 CurrentVersion = %d", m[1], CurrentVersion)
 	}
 	var sample map[string]any
-	if err := yaml.Unmarshal([]byte(readmeYamlBlock(t, doc, "## 配置说明")), &sample); err != nil {
-		t.Fatalf("README 配置说明的 yaml 样例解析失败: %v", err)
+	if err := yaml.Unmarshal([]byte(docYamlBlock(t, doc, "## 6. 配置说明")), &sample); err != nil {
+		t.Fatalf("USAGE.md 配置说明的 yaml 样例解析失败: %v", err)
 	}
 	got, ok := sample["version"].(int)
 	if !ok {
@@ -87,9 +87,9 @@ func TestContractConfigVersionPinned(t *testing.T) {
 }
 
 func TestContractConfigKeysMatchDocs(t *testing.T) {
-	doc := readme(t)
+	doc := usageDoc(t)
 	var sample map[string]any
-	if err := yaml.Unmarshal([]byte(readmeYamlBlock(t, doc, "## 配置说明")), &sample); err != nil {
+	if err := yaml.Unmarshal([]byte(docYamlBlock(t, doc, "## 6. 配置说明")), &sample); err != nil {
 		t.Fatalf("配置说明的 yaml 样例解析失败: %v", err)
 	}
 	checkContractKeys(t, "config", sample, reflect.TypeOf(Config{}))
@@ -115,12 +115,12 @@ func checkContractKeys(t *testing.T, path string, doc any, st reflect.Type) {
 	}
 	for name := range want {
 		if _, ok := dm[name]; !ok {
-			t.Errorf("%s: README「配置说明」缺键 %q（结构体有、样例没写——用户就不知道它存在）", path, name)
+			t.Errorf("%s: USAGE.md「配置说明」缺键 %q（结构体有、样例没写——用户就不知道它存在）", path, name)
 		}
 	}
 	for name := range dm {
 		if _, ok := want[name]; !ok {
-			t.Errorf("%s: README「配置说明」多出键 %q（结构体已没有对应字段——"+
+			t.Errorf("%s: USAGE.md「配置说明」多出键 %q（结构体已没有对应字段——"+
 				"键改名或删除属于破坏性变更）", path, name)
 		}
 	}

@@ -41,7 +41,7 @@ func TestContractCommands(t *testing.T) {
 	for name, subs := range contractCommands {
 		cmd := findSub(rootCmd, name)
 		if cmd == nil {
-			t.Errorf("契约命令「tongtu %s」不存在（README「1.0 兼容性承诺」）", name)
+			t.Errorf("契约命令「tongtu %s」不存在（USAGE.md「1.0 兼容性承诺」）", name)
 			continue
 		}
 		if cmd.Hidden {
@@ -63,7 +63,7 @@ func TestContractCommands(t *testing.T) {
 func TestContractGlobalFlags(t *testing.T) {
 	for _, name := range []string{"config", "no-sysproxy", "no-mitm", "no-tray", "hidden"} {
 		if rootCmd.PersistentFlags().Lookup(name) == nil {
-			t.Errorf("缺少全局标志 --%s（README「1.0 兼容性承诺」）", name)
+			t.Errorf("缺少全局标志 --%s（USAGE.md「1.0 兼容性承诺」）", name)
 		}
 	}
 	if statusCmd.Flags().Lookup("json") == nil {

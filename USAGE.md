@@ -566,3 +566,37 @@ tongtu cert uninstall        # 3. 移除当前用户存储里的本地根证书
   [LICENSE](LICENSE)；用到的第三方开源组件（托盘、命令行、系统调用绑定、配置解析等）与数据来源
   （GitHub520、公共 DoH 端点）在 [THIRD-PARTY.md](THIRD-PARTY.md) 里逐条列出并致谢。
 - 文档中出现的 Steam、GitHub 等名称属于各自所有者，本项目与它们没有从属或背书关系。
+
+---
+
+## 13. 兼容性承诺
+
+### 1.0 兼容性承诺（从 1.0.0 起）
+
+`1.0.0` 之后只做向后兼容的增量。下面这些是对外契约，改名、删除或改变语义必须抬 major 并写明迁移方法：
+
+- **命令与全局标志**：`start` / `stop` / `status` / `test` / `cert install|status|uninstall` /
+  `autostart on|off|status` / `version`，以及 `--config`、`--no-sysproxy`、
+  `--no-mitm`、`--no-tray`、`--hidden`、`--json`、`--check`。`--config` 与四个启动开关
+  是根命令的全局标志（`tongtu --hidden` 与 `tongtu start --hidden` 等价）；
+  `--json` 属于 `status`、`--check` 属于 `version`。新增命令或标志不受限制。
+- **退出码**：成功为 `0`，失败为非 `0`。脚本请只判断「是否为 0」，不要依赖具体的非零值。
+- **配置文件**：`%APPDATA%\tongtu\config.yaml` 的 `version: 5` 与「配置说明」里列出的键。
+  版本升级只补新键、修正已知错误值，不会重置你显式写过的设置；升级前会备份为
+  `config.yaml.vN.bak`。未知键会被忽略，并在下次保存时丢失（不要用它存自己的数据）。
+- **数据位置**：配置、CA、日志仍在 `%APPDATA%\tongtu`，覆盖 exe 不会删除它们；
+  允许新增文件，但不会无故改名或搬走。
+- **系统状态边界**：任何异常退出后不留下错误的系统代理；不抢回被其他程序接管的系统代理；
+  不自动下载替换 exe；不上传任何遥测数据。
+
+不在契约内（可随版本变化，不算破坏性变更）：
+
+- `__guard` / `__recover` 等内部命令，以及控制端口 `/status`、`/mode`、`/shutdown` 的具体形状；
+- 托盘菜单与窗口控件的具体位置、尺寸与绘制细节（只承诺功能可达、键盘可操作）；
+- 日志与提示文本的具体措辞；
+- `tools/` 下验收脚本的参数与输出格式。
+
+上面的承诺由 `cmd/tongtu/contract_test.go` 与 `internal/config/contract_test.go`
+在 CI 里逐条执行（命令树、全局标志、退出码、配置 `version` 与键集合、数据位置、
+出网白名单）：改坏任何一条，测试直接变红。要改契约本身，先改本节并抬 major，
+再改这两个文件。
