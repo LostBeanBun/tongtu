@@ -212,7 +212,7 @@ func (w *rotatingLog) rotate() {
 func backupName(path string, i int) string { return fmt.Sprintf("%s.%d", path, i) }
 
 // Version 是发行版本号（由 VERSION 与构建参数保持一致）。
-var Version = "1.0.0"
+var Version = "1.1.0"
 
 var (
 	flagCheckUpdate bool
