@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-
 	"tongtu/internal/mitm"
 	"tongtu/internal/rules"
 )
@@ -27,13 +26,10 @@ func discardLog() *slog.Logger {
 func mustRules(t *testing.T) *rules.Set {
 	t.Helper()
 	rs, err := rules.Load([]string{"steam"})
-	if err != nil {
-		t.Fatalf("rules.Load: %v", err)
-	}
+	must(t, err)
 	return rs
 }
 
-// failLookup 记录不应发生的解析调用。
 func failLookup(t *testing.T, note string) LookupFunc {
 	return func(ctx context.Context, host string) ([]net.IP, error) {
 		t.Errorf("%s: 不应触发白名单解析（host=%s）", note, host)
@@ -41,7 +37,6 @@ func failLookup(t *testing.T, note string) LookupFunc {
 	}
 }
 
-// localLookup 让白名单主机解析到本地回环。
 func localLookup(t *testing.T, want string) (LookupFunc, *int) {
 	var calls int
 	return func(ctx context.Context, host string) ([]net.IP, error) {
@@ -58,17 +53,13 @@ func TestPlainHTTPForward(t *testing.T) {
 		fmt.Fprint(w, "hello-http")
 	}))
 	defer upstream.Close()
-
 	p := NewWithLookup(mustRules(t), failLookup(t, "HTTP 转发"), discardLog())
 	px := httptest.NewServer(p)
 	defer px.Close()
-
 	pxURL, _ := url.Parse(px.URL)
 	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pxURL)}}
 	resp, err := client.Get(upstream.URL + "/x")
-	if err != nil {
-		t.Fatalf("GET: %v", err)
-	}
+	must(t, err)
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
 	if string(body) != "hello-http" {
@@ -79,7 +70,6 @@ func TestPlainHTTPForward(t *testing.T) {
 	}
 }
 
-// startTLSUpstream 启动一个本地 TLS 服务，返回端口。
 func startTLSUpstream(t *testing.T) (port string) {
 	t.Helper()
 	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -87,13 +77,10 @@ func startTLSUpstream(t *testing.T) (port string) {
 	}))
 	t.Cleanup(up.Close)
 	u, err := url.Parse(up.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	return u.Port()
 }
 
-// connectByHandshake 手工执行 CONNECT 隧道并完成一次 TLS GET 请求。
 func connectByHandshake(t *testing.T, proxyAddr, target string) (string, error) {
 	t.Helper()
 	conn, err := net.Dial("tcp", proxyAddr)
@@ -101,7 +88,6 @@ func connectByHandshake(t *testing.T, proxyAddr, target string) (string, error) 
 		return "", err
 	}
 	defer conn.Close()
-
 	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
 	br := bufio.NewReader(conn)
 	status, err := br.ReadString('\n')
@@ -121,7 +107,6 @@ func connectByHandshake(t *testing.T, proxyAddr, target string) (string, error) 
 			break
 		}
 	}
-
 	host, _, _ := net.SplitHostPort(target)
 	tlsConn := tls.Client(conn, &tls.Config{ServerName: host, InsecureSkipVerify: true})
 	if err := tlsConn.Handshake(); err != nil {
@@ -148,12 +133,9 @@ func TestConnectWhitelistUsesInjectedLookup(t *testing.T) {
 	p := NewWithLookup(mustRules(t), lookup, discardLog())
 	px := httptest.NewServer(p)
 	defer px.Close()
-
 	target := net.JoinHostPort("steamcommunity.com", port)
 	body, err := connectByHandshake(t, px.Listener.Addr().String(), target)
-	if err != nil {
-		t.Fatalf("隧道测试失败: %v", err)
-	}
+	must(t, err)
 	if body != "hello-tls" {
 		t.Fatalf("响应内容错误: %q", body)
 	}
@@ -170,19 +152,14 @@ func TestConnectDirectSkipsLookup(t *testing.T) {
 	p := NewWithLookup(mustRules(t), failLookup(t, "非白名单 CONNECT"), discardLog())
 	px := httptest.NewServer(p)
 	defer px.Close()
-
 	target := net.JoinHostPort("127.0.0.1", port)
 	body, err := connectByHandshake(t, px.Listener.Addr().String(), target)
-	if err != nil {
-		t.Fatalf("直通隧道失败: %v", err)
-	}
+	must(t, err)
 	if body != "hello-tls" {
 		t.Fatalf("响应内容错误: %q", body)
 	}
 }
 
-// TestNormalizeCandidateKeepsIPv6 候选 IP 归一化不能把 IPv6 变成空地址。
-// 之前这里直接写 ip.To4()，而它对 IPv6 返回 nil——一旦有 IPv6 候选就会拨号到 "<nil>"。
 func TestNormalizeCandidateKeepsIPv6(t *testing.T) {
 	v4 := normalizeCandidate(net.ParseIP("140.82.112.3"))
 	if v4.To4() == nil || v4.String() != "140.82.112.3" {
@@ -198,10 +175,7 @@ func TestNormalizeCandidateKeepsIPv6(t *testing.T) {
 	}
 }
 
-// TestMITMStripsSNI 验证无 SNI 反代：客户端用真实 SNI 发起 CONNECT，
-// 本地解密后由本代理转发，但出站 TLS 握手不携带 SNI。
 func TestMITMStripsSNI(t *testing.T) {
-	// 上游记录握手收到的 SNI（应为空）
 	var gotSNI atomic.Value
 	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != "steamcommunity.com" {
@@ -217,12 +191,8 @@ func TestMITMStripsSNI(t *testing.T) {
 	up.StartTLS()
 	defer up.Close()
 	upPort := func() string { u, _ := url.Parse(up.URL); return u.Port() }()
-
 	ca, err := mitm.LoadOrCreate(t.TempDir())
-	if err != nil {
-		t.Fatalf("CA: %v", err)
-	}
-
+	must(t, err)
 	p := NewWithLookup(mustRules(t), failLookup(t, "MITM 路径不应触发白名单解析"), discardLog())
 	p.allowLoopback = true
 	p.SetLookupAll(func(ctx context.Context, host string) []net.IP {
@@ -231,13 +201,9 @@ func TestMITMStripsSNI(t *testing.T) {
 	p.EnableMITM(ca, func(h string) bool { return h == "steamcommunity.com" })
 	px := httptest.NewServer(p)
 	defer px.Close()
-
-	// 客户端带真实 SNI=steamcommunity.com 走 CONNECT；代理应剥掉 SNI 后再出站
 	target := net.JoinHostPort("steamcommunity.com", upPort)
 	body, err := connectByHandshake(t, px.Listener.Addr().String(), target)
-	if err != nil {
-		t.Fatalf("MITM 隧道失败: %v", err)
-	}
+	must(t, err)
 	if body != "hello-mitm" {
 		t.Fatalf("响应内容错误: %q", body)
 	}
@@ -249,7 +215,6 @@ func TestMITMStripsSNI(t *testing.T) {
 	}
 }
 
-// connectPeerCert 完成一次 CONNECT + TLS 握手，返回客户端看到的叶证书 DER 与响应体。
 func connectPeerCert(t *testing.T, proxyAddr, target string) ([]byte, string, error) {
 	t.Helper()
 	conn, err := net.Dial("tcp", proxyAddr)
@@ -257,7 +222,6 @@ func connectPeerCert(t *testing.T, proxyAddr, target string) ([]byte, string, er
 		return nil, "", err
 	}
 	defer conn.Close()
-
 	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
 	br := bufio.NewReader(conn)
 	status, err := br.ReadString('\n')
@@ -277,7 +241,6 @@ func connectPeerCert(t *testing.T, proxyAddr, target string) ([]byte, string, er
 			break
 		}
 	}
-
 	host, _, _ := net.SplitHostPort(target)
 	tlsConn := tls.Client(conn, &tls.Config{ServerName: host, InsecureSkipVerify: true})
 	if err := tlsConn.Handshake(); err != nil {
@@ -288,7 +251,6 @@ func connectPeerCert(t *testing.T, proxyAddr, target string) ([]byte, string, er
 		return nil, "", fmt.Errorf("未收到对端证书")
 	}
 	raw := peers[0].Raw
-
 	if _, err := io.WriteString(tlsConn, "GET /probe HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n\r\n"); err != nil {
 		return nil, "", err
 	}
@@ -304,9 +266,6 @@ func connectPeerCert(t *testing.T, proxyAddr, target string) ([]byte, string, er
 	return raw, string(body), nil
 }
 
-// TestMITMRuntimeToggle 验证「无 SNI 反代」可以随时热停用：
-// 启用时客户端拿到的是本地 CA 签发的证书；停用后同样的 CONNECT 回退为普通隧道，
-// 客户端直接看到上游证书。
 func TestMITMRuntimeToggle(t *testing.T) {
 	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprint(w, "hello-tls")
@@ -314,56 +273,110 @@ func TestMITMRuntimeToggle(t *testing.T) {
 	up.StartTLS()
 	defer up.Close()
 	u, err := url.Parse(up.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	upRaw := up.Certificate().Raw
-
 	ca, err := mitm.LoadOrCreate(t.TempDir())
-	if err != nil {
-		t.Fatalf("CA: %v", err)
-	}
-
+	must(t, err)
 	p := NewWithLookup(mustRules(t), failLookup(t, "停用反代后按白名单隧道"), discardLog())
 	p.allowLoopback = true
 	p.SetLookupAll(func(context.Context, string) []net.IP { return []net.IP{net.IPv4(127, 0, 0, 1)} })
 	p.EnableMITM(ca, func(h string) bool { return h == "steamcommunity.com" })
-	if !p.MITMEnabled() {
-		t.Fatal("EnableMITM 之后应报告已启用")
-	}
+	check(t, p.MITMEnabled(), "EnableMITM 之后应报告已启用")
 	px := httptest.NewServer(p)
 	defer px.Close()
-
 	target := net.JoinHostPort("steamcommunity.com", u.Port())
-
 	raw, body, err := connectPeerCert(t, px.Listener.Addr().String(), target)
-	if err != nil {
-		t.Fatalf("启用反代时连接失败: %v", err)
-	}
+	must(t, err)
 	if body != "hello-tls" {
 		t.Fatalf("启用反代时响应错误: %q", body)
 	}
 	leaf, err := ca.Leaf("steamcommunity.com")
-	if err != nil {
-		t.Fatalf("签发本地证书失败: %v", err)
-	}
-	if !bytes.Equal(raw, leaf.Certificate[0]) {
-		t.Fatal("启用反代时应返回本地 CA 签发的证书")
-	}
-
+	must(t, err)
+	check(t, bytes.Equal(raw, leaf.Certificate[0]), "启用反代时应返回本地 CA 签发的证书")
 	p.DisableMITM()
-	if p.MITMEnabled() {
-		t.Fatal("DisableMITM 之后应报告已停用")
-	}
-
+	check(t, !(p.MITMEnabled()), "DisableMITM 之后应报告已停用")
 	raw, body, err = connectPeerCert(t, px.Listener.Addr().String(), target)
-	if err != nil {
-		t.Fatalf("停用反代后连接失败: %v", err)
-	}
+	must(t, err)
 	if body != "hello-tls" {
 		t.Fatalf("停用反代后响应错误: %q", body)
 	}
-	if !bytes.Equal(raw, upRaw) {
-		t.Fatal("停用反代后应直传上游证书（说明已回退为普通隧道）")
+	check(t, bytes.Equal(raw, upRaw), "停用反代后应直传上游证书（说明已回退为普通隧道）")
+}
+
+func TestPlainHTTPStripsAltSvc(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Alt-Svc", `h3=":443"; ma=86400`)
+		fmt.Fprint(w, "ok")
+	}))
+	defer upstream.Close()
+	p := NewWithLookup(mustRules(t), failLookup(t, "HTTP 转发"), discardLog())
+	px := httptest.NewServer(p)
+	defer px.Close()
+	pxURL, _ := url.Parse(px.URL)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pxURL)}}
+	resp, err := client.Get(upstream.URL + "/x")
+	must(t, err)
+	defer resp.Body.Close()
+	if got := resp.Header.Get("Alt-Svc"); got != "" {
+		t.Fatalf("Alt-Svc 应被剥离，实际为 %q", got)
 	}
+}
+
+func TestMITMStripsAltSvc(t *testing.T) {
+	up := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Alt-Svc", `h3=":443"; ma=86400`)
+		fmt.Fprint(w, "hello-mitm")
+	}))
+	up.StartTLS()
+	defer up.Close()
+	u, err := url.Parse(up.URL)
+	must(t, err)
+	ca, err := mitm.LoadOrCreate(t.TempDir())
+	must(t, err)
+	p := NewWithLookup(mustRules(t), failLookup(t, "MITM 路径不应触发白名单解析"), discardLog())
+	p.allowLoopback = true
+	p.SetLookupAll(func(context.Context, string) []net.IP { return []net.IP{net.IPv4(127, 0, 0, 1)} })
+	p.EnableMITM(ca, func(h string) bool { return h == "steamcommunity.com" })
+	px := httptest.NewServer(p)
+	defer px.Close()
+	resp := connectMITMResponse(t, px.Listener.Addr().String(), net.JoinHostPort("steamcommunity.com", u.Port()))
+	defer resp.Body.Close()
+	if got := resp.Header.Get("Alt-Svc"); got != "" {
+		t.Fatalf("Alt-Svc 应被剥离，实际为 %q", got)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "hello-mitm" {
+		t.Fatalf("响应内容错误: %q", body)
+	}
+}
+
+func connectMITMResponse(t *testing.T, proxyAddr, target string) *http.Response {
+	t.Helper()
+	conn, err := net.Dial("tcp", proxyAddr)
+	must(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+	br := bufio.NewReader(conn)
+	status, err := br.ReadString('\n')
+	must(t, err)
+	if !strings.Contains(status, "200") {
+		rest, _ := io.ReadAll(br)
+		t.Fatalf("CONNECT 被拒绝: %s%s", status, rest)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		must(t, err)
+		if line == "\r\n" || line == "\n" {
+			break
+		}
+	}
+	host, _, _ := net.SplitHostPort(target)
+	tlsConn := tls.Client(conn, &tls.Config{ServerName: host, InsecureSkipVerify: true})
+	must(t, tlsConn.Handshake())
+	if _, err := io.WriteString(tlsConn, "GET /probe HTTP/1.1\r\nHost: "+host+"\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatalf("写请求失败: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), &http.Request{Method: http.MethodGet})
+	must(t, err)
+	return resp
 }

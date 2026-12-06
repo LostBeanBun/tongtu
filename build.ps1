@@ -3,7 +3,7 @@
 #   .\build.ps1                 # 版本号自动读取仓库根目录的 VERSION
 #   .\build.ps1 -Version 0.2.0  # 临时指定版本号（不改 VERSION 文件）
 #
-# 改版本号请用 .\bump.ps1（同时更新 VERSION 与 version.go，见 CHANGELOG.md 开头的规则）。
+# 改版本号请用 .\bump.ps1（同时更新 VERSION 与 root.go，见 CHANGELOG.md 开头的规则）。
 #
 # 关键：-H windowsgui 让 exe 走「图形子系统」。
 # 这样双击时 Windows 根本不会给通途创建 cmd 窗口（不是隐藏，是没有），

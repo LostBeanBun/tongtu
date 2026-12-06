@@ -74,10 +74,6 @@ func TestLoadUnknownService(t *testing.T) {
 	}
 }
 
-// TestHostsCoverSteamStoreHosts 提醒：预热名单要覆盖到「必须走反代」的主机。
-//
-// 0.12 起不再写系统 hosts（hosts 模式已移除），这份名单用于连接预热（见 proxy.Warm），
-// 名单里少了某个主机，Steam 客户端首次访问就要多等一次冷解析。
 func TestHostsCoverSteamStoreHosts(t *testing.T) {
 	set, err := Load([]string{"steam"})
 	if err != nil {
@@ -100,7 +96,6 @@ func TestHostsCoverSteamStoreHosts(t *testing.T) {
 	}
 }
 
-// TestAddPatterns 自定义站点：精确域名与通配都要能命中；重复添加是幂等的。
 func TestAddPatterns(t *testing.T) {
 	set, err := Load([]string{"github"})
 	if err != nil {
@@ -108,7 +103,6 @@ func TestAddPatterns(t *testing.T) {
 	}
 	set.AddPatterns([]string{"My.Site.com", "*.example.com", "my.site.com", ""})
 	set.AddPatterns([]string{"*.example.com"}) // 重复添加不应产生第二份
-
 	if got := set.CustomPatterns(); len(got) != 2 || got[0] != "my.site.com" || got[1] != "*.example.com" {
 		t.Fatalf("自定义模式未规范化/去重: %v", got)
 	}
@@ -130,7 +124,6 @@ func TestAddPatterns(t *testing.T) {
 	}
 }
 
-// TestCustomHosts 精确主机名进预热名单；通配无法枚举，只靠系统代理模式（不进名单）。
 func TestCustomHosts(t *testing.T) {
 	set, err := Load([]string{"github"})
 	if err != nil {

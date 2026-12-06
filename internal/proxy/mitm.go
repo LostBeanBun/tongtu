@@ -1,13 +1,5 @@
 package proxy
 
-// 本文件实现「无 SNI 反代」（MITM）：
-//   - 浏览器/客户端 → 本地（由本地 CA 签发的证书解密）
-//   - 本地 → 目标站点：TLS 握手不携带 SNI（GFW 仅凭 ClientHello SNI 阻断），
-//     以 HTTP 请求的 Host 头完成站点路由（实测 steamcommunity.com / raw.githubusercontent.com 可行）
-//   - 候选 IP 来自干净 DoH 并查结果（不使用被污染的系统 DNS），TCP+TLS 逐 IP 探测并缓存优选
-//
-// 仅对配置显式列出的域名启用；其余流量仍走不解密隧道。
-
 import (
 	"bufio"
 	"context"
@@ -21,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
 	"tongtu/internal/mitm"
 )
 
@@ -50,7 +41,6 @@ func (p *Proxy) SetLookupAllUncached(f LookupAllFunc) {
 // EnableMITM 装配无 SNI 反代：ca 为本地根证书，match 判断 host 是否需要反代。
 // 可在 New 之后随时调用；重复调用会整体替换名单与证书（托盘运行时开关用）。
 func (p *Proxy) EnableMITM(ca *mitm.CA, match func(host string) bool) {
-	// 上游：拨号不带 SNI，靠 Host 头路由
 	mtr := &http.Transport{
 		DialTLSContext:        p.dialTLSNoSNI,
 		ForceAttemptHTTP2:     false,
@@ -61,14 +51,10 @@ func (p *Proxy) EnableMITM(ca *mitm.CA, match func(host string) bool) {
 		DisableCompression:    true, // 纯转发，不改写 body
 	}
 	mrp := &httputil.ReverseProxy{
-		// 用 Rewrite（Director 已废弃）：它还会顺手丢掉客户端自带的
-		// Forwarded / X-Forwarded-* 头，转发更「透明」。
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			// 解密后的请求为 origin-form，补齐出站 URL（scheme=https → 走 DialTLSContext）
 			if pr.Out.URL.Scheme == "" {
 				pr.Out.URL.Scheme = "https"
 			}
-			// Out.Host 保持客户端请求的原始 Host：出站靠 Host 头路由（SNI 已剥离）
 			if pr.Out.URL.Host == "" {
 				pr.Out.URL.Host = pr.Out.Host
 			}
@@ -81,25 +67,20 @@ func (p *Proxy) EnableMITM(ca *mitm.CA, match func(host string) bool) {
 			http.Error(w, "bad gateway: "+err.Error(), http.StatusBadGateway)
 		},
 	}
-	// handler 自带名单校验，不依赖 p 上的字段，避免运行时替换引发竞态
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !match(stripPort(r.Host)) {
-			// 防滥用：本地 MITM 只服务配置列出的域名
 			http.Error(w, "host not allowed", http.StatusMisdirectedRequest)
 			return
 		}
 		mrp.ServeHTTP(w, r)
 	})
-
 	p.mitmMu.Lock()
 	p.mitmCa, p.matchMITM = ca, match
 	p.mtr, p.mrp, p.mitmHandler = mtr, mrp, handler
 	p.mitmMu.Unlock()
-
 	p.goodMu.Lock()
 	p.good = make(map[string]goodEntry)
 	p.goodMu.Unlock()
-
 	p.mitmActive.Store(true)
 }
 
@@ -112,7 +93,6 @@ func (p *Proxy) DisableMITM() {
 // MITMEnabled 报告无 SNI 反代当前是否启用。
 func (p *Proxy) MITMEnabled() bool { return p.mitmActive.Load() }
 
-// mitmMatch 判断 host 是否需要走反代（未启用时恒为 false）。
 func (p *Proxy) mitmMatch(host string) bool {
 	if !p.mitmActive.Load() {
 		return false
@@ -123,21 +103,18 @@ func (p *Proxy) mitmMatch(host string) bool {
 	return match != nil && match(host)
 }
 
-// mitmComponents 取回当前证书与名单的快照（供 TLS 配置使用）。
 func (p *Proxy) mitmComponents() (*mitm.CA, func(string) bool) {
 	p.mitmMu.RLock()
 	defer p.mitmMu.RUnlock()
 	return p.mitmCa, p.matchMITM
 }
 
-// mitmHandlerSnapshot 取回当前反代处理器（供单连接服务使用）。
 func (p *Proxy) mitmHandlerSnapshot() http.Handler {
 	p.mitmMu.RLock()
 	defer p.mitmMu.RUnlock()
 	return p.mitmHandler
 }
 
-// handleMITMConnect 处理需要反代的 CONNECT：本地终结 TLS 后按 HTTP 逐请求转发。
 func (p *Proxy) handleMITMConnect(w http.ResponseWriter, r *http.Request, target string) {
 	hj, ok := w.(http.Hijacker)
 	if !ok {
@@ -164,18 +141,13 @@ func (p *Proxy) handleMITMConnect(w http.ResponseWriter, r *http.Request, target
 	}()
 }
 
-// serveMITMStream 在已建立（或已 200）的连接上完成服务端 TLS 握手并逐请求转发。
-// defaultPort 用于请求 Host 头缺端口时的出站回退（CONNECT 目标端口或 443）。
 func (p *Proxy) serveMITMStream(client net.Conn, br *bufio.Reader, defaultPort string) {
 	defer client.Close()
-
-	// 客户端侧字节统计（TLS 层明文之外的计数）
 	var reader io.Reader = client
 	if br != nil && br.Buffered() > 0 {
 		reader = io.MultiReader(br, client)
 	}
 	counted := &countingConn{Conn: &bufConn{Conn: client, r: reader}, in: &p.c.bytesIn, out: &p.c.bytesOut}
-
 	tlsConn := tls.Server(counted, p.tlsServerConfig())
 	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
 	if err := tlsConn.Handshake(); err != nil {
@@ -191,8 +163,6 @@ func (p *Proxy) serveMITMStream(client net.Conn, br *bufio.Reader, defaultPort s
 	p.serveOneConn(tlsConn, p.withDefaultPort(h, defaultPort))
 }
 
-// withDefaultPort 为 Host 头缺端口的请求补齐出站拨号端口（CONNECT 目标端口）。
-// 只写入 URL.Host 供 Transport 拨号，不改写 Host 头本身。
 func (p *Proxy) withDefaultPort(next http.Handler, port string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if port != "" && r.URL.Host == "" {
@@ -204,8 +174,6 @@ func (p *Proxy) withDefaultPort(next http.Handler, port string) http.Handler {
 	})
 }
 
-// tlsServerConfig 返回 MITM 服务端 TLS 配置：按 SNI 动态选证书，只允许 HTTP/1.1。
-// 证书与名单在握手开始时取一次快照，避免与运行时的启停相互竞态。
 func (p *Proxy) tlsServerConfig() *tls.Config {
 	ca, match := p.mitmComponents()
 	return &tls.Config{
@@ -227,38 +195,29 @@ func (p *Proxy) tlsServerConfig() *tls.Config {
 	}
 }
 
-// serveOneConn 以单连接 http.Server 方式运行 handler（支持 keep-alive 与101升级）。
 func (p *Proxy) serveOneConn(conn net.Conn, handler http.Handler) {
 	l := &singleConnListener{conn: conn, addr: conn.RemoteAddr(), done: make(chan struct{})}
 	_ = (&http.Server{Handler: handler, ReadHeaderTimeout: 30 * time.Second}).Serve(l)
 }
 
-// dialTLSNoSNI 是 MITM 出站拨号：候选 IP 逐个 TCP+TLS 探测，握手不携带 SNI。
 func (p *Proxy) dialTLSNoSNI(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		host, port = addr, "443"
 	}
-
-	// 单个候选：TCP + 无 SNI TLS 握手
 	dialOne := func(cctx context.Context, ip net.IP) (net.Conn, error) {
 		return p.dialOneNoSNI(cctx, network, port, ip)
 	}
-
-	// 快路径：已知优选 IP 直接拨号，完全跳过 DoH 查询（显著降低二次请求延迟）。
 	if ip, ok := p.goodIP(host); ok {
 		if c, err := dialOne(ctx, ip); err == nil {
 			return c, nil
 		}
 		p.forgetGood(host)
 	}
-
 	candidates := p.mitmCandidates(ctx, host)
 	if len(candidates) == 0 {
 		return nil, fmt.Errorf("%s 无干净候选 IP（DoH 全部失败）", host)
 	}
-
-	// 其余候选并发竞速，首个握手成功者胜出
 	c, winIP, err := dialRace(ctx, candidates, dialOne)
 	if err != nil {
 		return nil, fmt.Errorf("无 SNI 拨号全部失败（%d 个候选）: %w", len(candidates), err)
@@ -268,14 +227,11 @@ func (p *Proxy) dialTLSNoSNI(ctx context.Context, network, addr string) (net.Con
 	return c, nil
 }
 
-// dialOneNoSNI 建立到单个候选 IP 的 TCP 连接并完成「不携带 SNI」的 TLS 握手。
-// 供真实请求与启动预热（warm.go）共用，保证两条路径的候选语义与优选缓存完全一致。
 func (p *Proxy) dialOneNoSNI(cctx context.Context, network, port string, ip net.IP) (net.Conn, error) {
 	raw, derr := p.dialer.DialContext(cctx, network, net.JoinHostPort(ip.String(), port))
 	if derr != nil {
 		return nil, derr
 	}
-	// 关键：ServerName 为空 → ClientHello 不携带 SNI 扩展
 	tc := tls.Client(raw, &tls.Config{
 		ServerName:         "",
 		InsecureSkipVerify: true, // 无法在无 SNI 下校验证书；对浏览器的正确性由本地 MITM 证书保证
@@ -291,13 +247,9 @@ func (p *Proxy) dialOneNoSNI(cctx context.Context, network, port string, ip net.
 	return tc, nil
 }
 
-// mitmCandidates 返回候选 IP：静态/远程优选在前，其后是干净 DoH 并查结果。
-// 用 LookupAllUncached（而非带缓存的 LookupAll）——优选需要真实可达的候选，
-// 而 DoH 缓存可能已过期或指向已被 GFW 污染的 IP。
 func (p *Proxy) mitmCandidates(ctx context.Context, host string) []net.IP {
 	var out []net.IP
 	seen := make(map[string]bool)
-
 	var ips []net.IP
 	lookup := p.lookupAllUncached
 	if lookup == nil {
@@ -325,8 +277,6 @@ func (p *Proxy) mitmCandidates(ctx context.Context, host string) []net.IP {
 	return out
 }
 
-// normalizeCandidate 把 4-in-6 形式的地址压成 IPv4，其余（真正的 IPv6）原样保留。
-// 注意不能直接写 ip.To4()：对 IPv6 它返回 nil，会把候选变成空地址。
 func normalizeCandidate(ip net.IP) net.IP {
 	if v4 := ip.To4(); v4 != nil {
 		return v4
@@ -359,17 +309,11 @@ func (p *Proxy) forgetGood(host string) {
 }
 
 // ResetNetwork 丢弃与旧网络绑定的状态：优选 IP 缓存与空闲连接。
-//
-// 触发时机是睡眠恢复、换 Wi-Fi / 插网线、VPN 开关等——旧网络选出的边缘 IP 与新网络
-// 往往不再可达，继续走「优选」反而比重新解析更慢。正在传输的连接不受影响；
-// 下一次请求会重新做 DoH 解析与候选竞速。并发安全、幂等。
 func (p *Proxy) ResetNetwork() {
 	p.goodMu.Lock()
 	p.good = make(map[string]goodEntry)
 	p.goodMu.Unlock()
-
 	p.tr.CloseIdleConnections()
-
 	p.mitmMu.RLock()
 	mtr := p.mtr
 	p.mitmMu.RUnlock()
@@ -378,8 +322,6 @@ func (p *Proxy) ResetNetwork() {
 	}
 }
 
-// singleConnListener 只接受一个连接的 net.Listener（单连接 http.Server 模式）。
-// 投递连接后的第二次 Accept 会阻塞到连接真正结束，避免 Serve 提前返回。
 type singleConnListener struct {
 	conn net.Conn
 	addr net.Addr
@@ -408,7 +350,6 @@ func (l *singleConnListener) Addr() net.Addr {
 	return l.conn.LocalAddr()
 }
 
-// closeSignalConn 在连接被 http.Server 关闭时通知 listener。
 type closeSignalConn struct {
 	net.Conn
 	once sync.Once
@@ -421,7 +362,6 @@ func (c *closeSignalConn) Close() error {
 	return err
 }
 
-// bufConn 在底层连接之上固定一个读取器（用于消费 Hijack 预读缓冲）。
 type bufConn struct {
 	net.Conn
 	r io.Reader

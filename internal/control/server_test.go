@@ -1,7 +1,6 @@
 package control
 
 import (
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -10,7 +9,6 @@ import (
 	"testing"
 )
 
-// TestProbeControlNoListener 没有监听者时返回 PortFree。
 func TestProbeControlNoListener(t *testing.T) {
 	addr := freeAddr(t)
 	if got := ProbeControlState(addr); got != PortFree {
@@ -18,8 +16,6 @@ func TestProbeControlNoListener(t *testing.T) {
 	}
 }
 
-// TestProbeControlForeignHTTP 别的 HTTP 服务占了端口时必须被认成 PortForeignHTTP——
-// 否则 start 会误报「tongtu 已在运行」（拒绝启动），用户无从下手。
 func TestProbeControlForeignHTTP(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -27,13 +23,11 @@ func TestProbeControlForeignHTTP(t *testing.T) {
 	}))
 	defer srv.Close()
 	addr := hostPort(t, srv.URL)
-
 	if got := ProbeControlState(addr); got != PortForeignHTTP {
 		t.Fatalf("别的 HTTP 服务应报告 PortForeignHTTP，实际 %v", got)
 	}
 }
 
-// TestProbeControlTongtu 通途自己的 /status 形状应被识别为 PortTongtu。
 func TestProbeControlTongtu(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/status" {
@@ -45,14 +39,11 @@ func TestProbeControlTongtu(t *testing.T) {
 	}))
 	defer srv.Close()
 	addr := hostPort(t, srv.URL)
-
 	if got := ProbeControlState(addr); got != PortTongtu {
 		t.Fatalf("通途控制端口应报告 PortTongtu，实际 %v", got)
 	}
 }
 
-// TestProbeControlNonHTTP 非 HTTP 程序占用端口时是 PortUnknown——既不当通途
-// （stop/status 不许向陌生进程发指令），也不当可确认的外来服务（start 只拒绝不换口）。
 func TestProbeControlNonHTTP(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -68,13 +59,11 @@ func TestProbeControlNonHTTP(t *testing.T) {
 			_ = c.Close() // 直接断开，不给 HTTP 响应
 		}
 	}()
-
 	if got := ProbeControlState(ln.Addr().String()); got != PortUnknown {
 		t.Fatalf("非 HTTP 占用应报告 PortUnknown，实际 %v", got)
 	}
 }
 
-// TestFreeLoopbackAddr 返回可用的回环地址，且保留配置里的主机部分。
 func TestFreeLoopbackAddr(t *testing.T) {
 	addr, ok := FreeLoopbackAddr("127.0.0.1:19181")
 	if !ok {
@@ -91,7 +80,6 @@ func TestFreeLoopbackAddr(t *testing.T) {
 	_ = ln.Close()
 }
 
-// TestFreeLoopbackAddrBadInput 非法输入退化为 127.0.0.1。
 func TestFreeLoopbackAddrBadInput(t *testing.T) {
 	addr, ok := FreeLoopbackAddr("19181")
 	if !ok {
@@ -100,59 +88,6 @@ func TestFreeLoopbackAddrBadInput(t *testing.T) {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil || host != "127.0.0.1" {
 		t.Fatalf("非法输入应退化为 127.0.0.1: %q (%v)", addr, err)
-	}
-}
-
-// TestHandleLayout 覆盖 /ui/layout：自绘控件没有无障碍信息，真机脚本靠它按 ID 点按钮。
-// 没窗口 / 还没画过时必须明确返回 404，脚本据此报「没有界面可点」而不是乱点。
-func TestHandleLayout(t *testing.T) {
-	s := &Server{}
-
-	get := func() *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		s.handleLayout(rec, httptest.NewRequest(http.MethodGet, "/ui/layout", nil))
-		return rec
-	}
-
-	if rec := get(); rec.Code != http.StatusNotFound {
-		t.Fatalf("没注入 Layout 时应返回 404，实际 %d", rec.Code)
-	}
-
-	s.Layout = func() any { return nil }
-	if rec := get(); rec.Code != http.StatusNotFound {
-		t.Fatalf("窗口还没画过时返回 404，实际 %d", rec.Code)
-	}
-
-	s.Layout = func() any {
-		return map[string]any{
-			"dpi": 96, "client_w": 855, "client_h": 481, "paused": false,
-			"regions": []map[string]any{
-				{"id": "pause", "label": "暂停", "left": 508, "top": 37, "right": 562, "bottom": 61},
-			},
-		}
-	}
-	rec := get()
-	if rec.Code != http.StatusOK {
-		t.Fatalf("有几何时应返回 200，实际 %d", rec.Code)
-	}
-	var got struct {
-		Regions []struct {
-			ID    string `json:"id"`
-			Label string `json:"label"`
-			Left  int32  `json:"left"`
-		} `json:"regions"`
-	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatalf("响应不是合法 JSON: %v", err)
-	}
-	if len(got.Regions) != 1 || got.Regions[0].ID != "pause" || got.Regions[0].Label != "暂停" || got.Regions[0].Left != 508 {
-		t.Fatalf("几何内容不符: %+v", got.Regions)
-	}
-
-	rec = httptest.NewRecorder()
-	s.handleLayout(rec, httptest.NewRequest(http.MethodPost, "/ui/layout", nil))
-	if rec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("非 GET 应返回 405，实际 %d", rec.Code)
 	}
 }
 

@@ -105,7 +105,6 @@ func runPrivilegedShell(script string) error {
 	return fmt.Errorf("需要管理员权限（未找到 pkexec 或免密 sudo）")
 }
 
-// syncNSSDB 尝试将证书同步到 Chrome / Edge / Chromium 使用的 ~/.pki/nssdb。
 func syncNSSDB(certPath string, add bool) {
 	if _, err := exec.LookPath("certutil"); err != nil {
 		return

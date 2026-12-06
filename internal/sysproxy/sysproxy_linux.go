@@ -14,14 +14,13 @@ import (
 )
 
 type linuxProxyState struct {
-	Backend     string `json:"backend"` // "gnome" | "kde"
-	Mode        string `json:"mode,omitempty"`
-	HTTPHost    string `json:"http_host,omitempty"`
-	HTTPPort    int    `json:"http_port,omitempty"`
-	HTTPSHost   string `json:"https_host,omitempty"`
-	HTTPSPort   int    `json:"https_port,omitempty"`
-	IgnoreHosts string `json:"ignore_hosts,omitempty"`
-	// KDE kioslaverc
+	Backend      string `json:"backend"` // "gnome" | "kde"
+	Mode         string `json:"mode,omitempty"`
+	HTTPHost     string `json:"http_host,omitempty"`
+	HTTPPort     int    `json:"http_port,omitempty"`
+	HTTPSHost    string `json:"https_host,omitempty"`
+	HTTPSPort    int    `json:"https_port,omitempty"`
+	IgnoreHosts  string `json:"ignore_hosts,omitempty"`
 	KDEProxyType string `json:"kde_proxy_type,omitempty"`
 	KDEHTTP      string `json:"kde_http,omitempty"`
 	KDEHTTPS     string `json:"kde_https,omitempty"`
@@ -32,7 +31,6 @@ func detectLinuxBackend() string {
 	de := strings.ToLower(os.Getenv("XDG_CURRENT_DESKTOP") + " " + os.Getenv("DESKTOP_SESSION"))
 	hasGsettings := hasGnomeProxySchema()
 	hasKDE := kdeWriteBin() != "" && kdeReadBin() != ""
-
 	if strings.Contains(de, "kde") || strings.Contains(de, "plasma") {
 		if hasKDE {
 			return "kde"
@@ -107,7 +105,6 @@ func readGnomeValues() (*Values, error) {
 	httpsHost := unquoteGVariant(gsettingsGet("org.gnome.system.proxy.https", "host"))
 	httpsPort, _ := strconv.Atoi(gsettingsGet("org.gnome.system.proxy.https", "port"))
 	ignore := gsettingsGet("org.gnome.system.proxy", "ignore-hosts")
-
 	st := linuxProxyState{
 		Backend:     "gnome",
 		Mode:        mode,

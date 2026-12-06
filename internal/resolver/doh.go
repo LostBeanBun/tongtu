@@ -1,7 +1,7 @@
-// package resolver 实现带缓存与端点故障转移的 DoH (DNS over HTTPS) 解析器。
 package resolver
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,18 +16,14 @@ import (
 	"time"
 )
 
-// Config 控制 DoH 解析行为。
 type Config struct {
-	Endpoints []string
-	Timeout   time.Duration
-	CacheMin  time.Duration
-	CacheMax  time.Duration
-
-	// RemoteHosts 是远程优选 IP 列表（hosts 格式）来源，作为 DoH 之外的候选人。
+	Endpoints      []string
+	Timeout        time.Duration
+	CacheMin       time.Duration
+	CacheMax       time.Duration
 	RemoteHosts    []string
 	RemoteHostsTTL time.Duration
-	// StaticHosts 是静态优选 IP（host -> IP 字符串列表），优先级最高。
-	StaticHosts map[string][]string
+	StaticHosts    map[string][]string
 }
 
 // Health 描述单个 DoH 端点的健康状态。
@@ -68,11 +64,10 @@ type Resolver struct {
 	log    *slog.Logger
 	remote *remoteHosts
 	static map[string][]net.IP
-
-	mu    sync.Mutex
-	cache map[string]cacheEntry
-	order []string // 端点故障转移顺序
-	state map[string]endpointState
+	mu     sync.Mutex
+	cache  map[string]cacheEntry
+	order  []string // 端点故障转移顺序
+	state  map[string]endpointState
 }
 
 // New 创建 Resolver。
@@ -122,7 +117,6 @@ func New(cfg Config, log *slog.Logger) *Resolver {
 	}
 }
 
-// mergeRemote 把静态/远程优选 IP 前置到候选列表（静态 > 远程 > DoH）。
 func (r *Resolver) mergeRemote(host string, out []net.IP) []net.IP {
 	var extra []net.IP
 	extra = append(extra, r.static[host]...)
@@ -154,8 +148,6 @@ func (r *Resolver) mergeRemote(host string, out []net.IP) []net.IP {
 }
 
 // Lookup 查询 host 的地址，带缓存：先查 A（IPv4），端点正常应答但没有 A 记录时
-// 再查 AAAA——只有 AAAA 的域名因此也能拿到干净解析，而不是回退系统 DNS。
-// 所有端点都拿不到可用地址时回退系统 DNS（可用性优先）。
 func (r *Resolver) Lookup(ctx context.Context, host string) ([]net.IP, error) {
 	host = normalizeHost(host)
 	if host == "" {
@@ -164,14 +156,11 @@ func (r *Resolver) Lookup(ctx context.Context, host string) ([]net.IP, error) {
 	if ips, ok := r.fromCache(host); ok {
 		return ips, nil
 	}
-
 	var errs []string
 	for _, ep := range r.unionOrder() {
 		ips, ttl, err := r.queryBest(ctx, ep, host)
 		if err != nil {
 			if isNoRecord(err) {
-				// 端点正常应答，只是这个域名没记录：端点是健康的，不能记进熔断账——
-				// 否则一个打错的自定义站点域名就能把全部端点降权一个冷却期。
 				r.markOK(ep)
 				continue
 			}
@@ -183,10 +172,6 @@ func (r *Resolver) Lookup(ctx context.Context, host string) ([]net.IP, error) {
 		r.store(host, ips, ttl)
 		return ips, nil
 	}
-
-	// 走到这里：要么端点全故障，要么每个端点都正常应答「没有记录」。
-	// 都回退系统 DNS，保证可用性优先（回退结果不写缓存）。
-	// 网络参数用 "ip"（IPv4+IPv6）：只有 AAAA 的域名也能拿到可用地址走 IPv6 直连。
 	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
 	if err != nil {
 		if len(errs) == 0 {
@@ -203,12 +188,6 @@ func (r *Resolver) Lookup(ctx context.Context, host string) ([]net.IP, error) {
 }
 
 // LookupPublic 与 Lookup 相同，但只保留公网 IPv4（供预热直连与批量解析使用）。
-//
-// 为什么把 IPv6 也滤掉：这里的取址口径是**预热 / 直连 / 批量解析**，统一用 IPv4——
-// 本机 IPv6 出口常不可用（只开了 v4 路由、运营商 v6 半残的情况很常见），
-// 把 v6 候选混进预热只会把探测时间浪费在注定失败的地址上。
-// 请求路径确实需要 IPv6 时（只有 AAAA 记录的域名）走的是 Lookup / LookupAll 的
-// AAAA 兜底（见 queryBest），不经过这里。
 func (r *Resolver) LookupPublic(ctx context.Context, host string) ([]net.IP, error) {
 	ips, err := r.Lookup(ctx, host)
 	if err != nil {
@@ -221,7 +200,6 @@ func (r *Resolver) LookupPublic(ctx context.Context, host string) ([]net.IP, err
 	return out, nil
 }
 
-// publicV4 只保留公网 IPv4：滤掉 IPv6（含 4-in-6）、私网、回环与未指定地址。
 func publicV4(ips []net.IP) []net.IP {
 	out := make([]net.IP, 0, len(ips))
 	for _, ip := range ips {
@@ -238,8 +216,6 @@ func publicV4(ips []net.IP) []net.IP {
 }
 
 // LookupAll 并查全部 DoH 端点并合并去重，返回干净候选 IP（命中缓存时直接返回）。
-// 与 Lookup 不同，它刻意不回退系统 DNS——供「无 SNI 拨号」使用：
-// 系统 DNS 在污染域名上会返回假 IP，宁可无候选也不能用。
 func (r *Resolver) LookupAll(ctx context.Context, host string) []net.IP {
 	host = normalizeHost(host)
 	if host == "" {
@@ -255,8 +231,6 @@ func (r *Resolver) LookupAll(ctx context.Context, host string) []net.IP {
 	return ips
 }
 
-// lookupGraceWindow 是「并查」在首个成功响应后继续等待其它端点的时间上限。
-// 慢或不可达的端点不再拖住整体延迟，同时仍给其它端点（可能更干净）一点时间。
 const lookupGraceWindow = 2 * time.Second
 
 // LookupAllUncached 并查全部端点并合并去重（忽略缓存，命中缓存时也强制重查）。
@@ -272,10 +246,6 @@ func (r *Resolver) LookupAllUncached(ctx context.Context, host string) []net.IP 
 	resCh := make(chan result, len(order))
 	for _, ep := range order {
 		go func(ep string) {
-			// 查询与调用方的取消解耦：调用方（代理请求）拿到结果后会立刻 cancel，
-			// 若在途查询跟着一起死，宽限期后到达的结果就只剩「调用方取消」这一种错误，
-			// 无从判断端点好坏，记账（accountLate）也就无从谈起。
-			// 生命周期改由自己的超时（r.cfg.Timeout）约束，最迟 cfg.Timeout 后必有结果。
 			ips, ttl, err := r.queryBest(context.WithoutCancel(ctx), ep, host)
 			resCh <- result{ep: ep, ips: ips, ttl: ttl, err: err}
 		}(ep)
@@ -283,44 +253,29 @@ func (r *Resolver) LookupAllUncached(ctx context.Context, host string) []net.IP 
 	seen := make(map[string]bool, len(order))
 	var out []net.IP
 	var minTTL time.Duration
-
-	// account 只做端点记账：成功记 OK、失败记 Fail，供 breaker（unionOrder 跳过
-	// 冷却期内的失败端点）降权。返回是否拿到了可用 IP。
 	account := func(res result) bool {
 		if res.err != nil {
 			if isNoRecord(res.err) {
-				// 「正常应答但没有记录」是回答不是故障：端点保持健康，不降权。
 				r.markOK(res.ep)
 				return false
 			}
-			// 查询已与调用方取消解耦，失败只取决于端点本身；
-			// 仍保留 Canceled 判断，避免把「没人要了」误算成端点故障。
 			if !errors.Is(res.err, context.Canceled) {
 				r.markFail(res.ep, res.err)
 			}
 			return false
 		}
 		if len(res.ips) == 0 {
-			// queryBest 不会返回「成功但空」；防御性处理同样按应答算，不记失败。
 			r.markOK(res.ep)
 			return false
 		}
 		r.markOK(res.ep)
 		return true
 	}
-
-	// accountLate 消费被放弃的在途结果（宽限期到点 / 调用方取消）：只记账，不参与合并。
-	// 关键在于「晚到的失败必须记账」：否则 1.1.1.1 这类在宽限期之后才报错的端点
-	// 永远进不了冷却，每个域名的冷查询都要重付一个宽限期
-	// （实测 tongtu test 的 DNS 一列全是 ~2000ms，而健康端点只要 30-150ms）。
 	accountLate := func(pending int) {
 		for i := 0; i < pending; i++ {
 			account(<-resCh)
 		}
 	}
-
-	// 首个成功响应后开始「宽限计时」：慢/不可达端点（如被拒连的 1.1.1.1）
-	// 不再拖住整体延迟，但仍在窗口内收集其它端点的结果以对抗单点污染。
 	var graceC <-chan time.Time
 	var graceTimer *time.Timer
 	collect := func(res result) {
@@ -343,7 +298,6 @@ func (r *Resolver) LookupAllUncached(ctx context.Context, host string) []net.IP 
 			graceC = graceTimer.C
 		}
 	}
-
 	read := 0
 loop:
 	for read < len(order) {
@@ -370,8 +324,6 @@ loop:
 	if graceTimer != nil {
 		graceTimer.Stop()
 	}
-	// 放弃的在途结果不能一丢了之：交给后台读干净并记账（channel 有全量缓冲，
-	// 查询 goroutine 不会因此卡住）。调用方不等它们——那正是宽限期的意义。
 	if pending := len(order) - read; pending > 0 {
 		go accountLate(pending)
 	}
@@ -429,64 +381,39 @@ func (r *Resolver) Health() []Health {
 }
 
 // Reset 丢弃与旧网络绑定的解析状态：DNS 缓存、端点故障顺序与故障标记、远程 hosts 缓存。
-//
-// 睡眠恢复 / 换网之后，旧缓存里的 IP 很可能已经不可达，端点故障也可能只是「当时没网」，
-// 不该继续把它们排在队尾。调用后下一次查询会按配置顺序重新探测所有端点。
-// 并发安全、幂等；不修改配置本身。
 func (r *Resolver) Reset() {
 	r.mu.Lock()
 	r.cache = make(map[string]cacheEntry)
 	r.order = append([]string(nil), r.cfg.Endpoints...)
 	r.state = make(map[string]endpointState)
 	r.mu.Unlock()
-
 	if r.remote != nil {
 		r.remote.invalidate()
 	}
 	r.client.CloseIdleConnections()
 }
 
-// DoH 查询用到的记录类型取值（URL 的 type 参数与 Answer.type 共用）。
 const (
-	qtypeA    = "A"
-	qtypeAAAA = "AAAA"
-
-	rrTypeA    = 1
-	rrTypeAAAA = 28
-
-	// dnsStatusNXDomain 是 DNS rcode 3：域名不存在。
+	qtypeA            = "A"
+	qtypeAAAA         = "AAAA"
+	rrTypeA           = 1
+	rrTypeAAAA        = 28
 	dnsStatusNXDomain = 3
 )
 
-// errNoRecords / errNXDomain 标记「端点正常应答，但没有可用记录」。
-//
-// 它们是**回答**而不是**故障**：端点好好地把结果送回来了（该类型无记录，
-// 或域名根本不存在）。把这类回答记进熔断账会把健康端点降权、在冷却期内被跳过——
-// 一个打错的自定义站点域名、或只有 AAAA 记录的域名，就能让全部 DoH 端点
-// 「集体阵亡」90 秒，`tongtu status` 的 DNS 端点也会误报 [fail]。
-// 调用方用 isNoRecord 区分这两类与真正的端点故障。
 var (
 	errNoRecords = errors.New("无该类型记录")
 	errNXDomain  = errors.New("域名不存在 (NXDOMAIN)")
 )
 
-// isNoRecord 报告 err 是否属于「端点正常应答但没有记录」（NODATA / NXDOMAIN）。
 func isNoRecord(err error) bool {
 	return errors.Is(err, errNoRecords) || errors.Is(err, errNXDomain)
 }
 
-// query 执行一次指定记录类型的 DoH 查询，返回地址与建议缓存时长。
-//
-// 返回错误分两类，调用方必须区分：
-//   - **端点故障**（传输失败、HTTP 非 200、响应解析失败、rcode 2/5 之类）：
-//     记进熔断账（markFail），冷却期内降权；
-//   - **正常应答但没有记录**（errNoRecords / errNXDomain）：端点是健康的，
-//     见 isNoRecord 的说明。
 func (r *Resolver) query(ctx context.Context, endpoint, host, qtype string) ([]net.IP, time.Duration, error) {
-	u := endpoint + "?name=" + url.QueryEscape(host) + "&type=" + qtype
 	qctx, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(qctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(qctx, http.MethodGet, endpoint+"?name="+url.QueryEscape(host)+"&type="+qtype, nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -507,8 +434,6 @@ func (r *Resolver) query(ctx context.Context, endpoint, host, qtype string) ([]n
 	if err := json.Unmarshal(body, &msg); err != nil {
 		return nil, 0, fmt.Errorf("响应解析失败: %w", err)
 	}
-	// NXDOMAIN 是「这个名字不存在」的权威回答，端点本身没问题；
-	// 名字都不存在，其它类型也不必再查了。
 	if msg.Status == dnsStatusNXDomain {
 		return nil, 0, fmt.Errorf("%w: %s", errNXDomain, host)
 	}
@@ -522,7 +447,7 @@ func (r *Resolver) query(ctx context.Context, endpoint, host, qtype string) ([]n
 	var ips []net.IP
 	var minTTL time.Duration
 	for _, a := range msg.Answer {
-		if a.Type != rrType { // 只取本次查询的记录类型（跳过 CNAME 等）
+		if a.Type != rrType {
 			continue
 		}
 		ip := net.ParseIP(a.Data)
@@ -530,35 +455,24 @@ func (r *Resolver) query(ctx context.Context, endpoint, host, qtype string) ([]n
 			continue
 		}
 		if rrType == rrTypeA {
-			ips = append(ips, ip.To4())
-		} else {
-			ips = append(ips, ip)
+			ip = ip.To4()
 		}
-		ttl := time.Duration(a.TTL) * time.Second
-		if ttl > 0 && (minTTL == 0 || ttl < minTTL) {
+		ips = append(ips, ip)
+		if ttl := time.Duration(a.TTL) * time.Second; ttl > 0 && (minTTL == 0 || ttl < minTTL) {
 			minTTL = ttl
 		}
 	}
 	if len(ips) == 0 {
 		return nil, 0, fmt.Errorf("无 %s 记录: %w", qtype, errNoRecords)
 	}
-	if minTTL <= 0 {
-		minTTL = r.cfg.CacheMin
-	}
 	if minTTL < r.cfg.CacheMin {
 		minTTL = r.cfg.CacheMin
-	}
-	if minTTL > r.cfg.CacheMax {
+	} else if minTTL > r.cfg.CacheMax {
 		minTTL = r.cfg.CacheMax
 	}
 	return ips, minTTL, nil
 }
 
-// queryBest 先查 A；端点正常应答但没有 A 记录（NODATA）时对同一端点再查 AAAA。
-//
-// 这是「只有 AAAA 记录的域名」的干净解析来源：此前这类域名只能回退系统 DNS
-// （污染域名上会拿到假地址）。NXDOMAIN 不再往下查——名字不存在，其它类型必然也是空的。
-// A 记录存在的域名行为完全不变：只查一次 A，不引入 IPv6 候选。
 func (r *Resolver) queryBest(ctx context.Context, endpoint, host string) ([]net.IP, time.Duration, error) {
 	ips, ttl, err := r.query(ctx, endpoint, host, qtypeA)
 	if !errors.Is(err, errNoRecords) {
@@ -597,7 +511,6 @@ func (r *Resolver) markFail(endpoint string, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.state[endpoint] = endpointState{err: err, lastTry: time.Now()}
-	// 失败端点移到队尾，让下次查询优先使用健康端点
 	for i, v := range r.order {
 		if v == endpoint && i < len(r.order)-1 {
 			copy(r.order[i:], r.order[i+1:])
@@ -613,12 +526,8 @@ func (r *Resolver) markOK(endpoint string) {
 	r.state[endpoint] = endpointState{lastOK: time.Now(), lastTry: time.Now()}
 }
 
-// breakerCooldown 是端点失败后的冷却时间：冷却期内不再参与「并查」，
-// 避免不可达端点（如境内被拒连的 1.1.1.1）每次都把查询拖满宽限窗口。
 const breakerCooldown = 90 * time.Second
 
-// unionOrder 返回「并查」要查询的端点：跳过冷却期内失败的端点；
-// 若全部处于冷却则退化为全部端点，保证仍有机会恢复。
 func (r *Resolver) unionOrder() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -643,10 +552,144 @@ func normalizeHost(h string) string {
 	return strings.TrimSuffix(h, ".")
 }
 
-// validIP 过滤掉环回、未指定、组播与链路本地地址。
 func validIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
 	return !ip.IsLoopback() && !ip.IsUnspecified() && !ip.IsMulticast() && !ip.IsLinkLocalUnicast()
+}
+
+type remoteHosts struct {
+	urls     []string
+	ttl      time.Duration
+	client   *http.Client
+	log      *slog.Logger
+	mu       sync.Mutex
+	entries  map[string][]net.IP
+	fetched  time.Time
+	fetching bool
+	gen      uint64
+}
+
+func newRemoteHosts(urls []string, ttl time.Duration, client *http.Client, log *slog.Logger) *remoteHosts {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &remoteHosts{urls: urls, ttl: ttl, client: client, log: log, entries: map[string][]net.IP{}}
+}
+
+func (rh *remoteHosts) ips(host string) []net.IP {
+	rh.mu.Lock()
+	defer rh.mu.Unlock()
+	if len(rh.urls) > 0 && !rh.fetching && (rh.fetched.IsZero() || time.Since(rh.fetched) > rh.ttl) {
+		rh.fetching = true
+		gen := rh.gen
+		go rh.refresh(gen)
+	}
+	out := rh.entries[host]
+	if len(out) == 0 {
+		return nil
+	}
+	cp := make([]net.IP, len(out))
+	copy(cp, out)
+	return cp
+}
+
+func (rh *remoteHosts) invalidate() {
+	rh.mu.Lock()
+	rh.gen++
+	rh.entries = map[string][]net.IP{}
+	rh.fetched = time.Time{}
+	rh.fetching = false
+	rh.mu.Unlock()
+	rh.client.CloseIdleConnections()
+}
+
+func (rh *remoteHosts) refresh(gen uint64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	entries := make(map[string][]net.IP)
+	got := 0
+	for _, u := range rh.urls {
+		data, err := rh.fetch(ctx, u)
+		if err != nil {
+			rh.log.Warn("远程 hosts 源获取失败", "url", u, "err", err)
+			continue
+		}
+		n := parseHosts(data, entries)
+		rh.log.Info("远程 hosts 源已加载", "url", u, "entries", n)
+		got++
+	}
+	rh.mu.Lock()
+	defer rh.mu.Unlock()
+	if gen != rh.gen {
+		return
+	}
+	rh.fetching = false
+	if got == 0 {
+		rh.fetched = time.Now().Add(-rh.ttl / 2)
+		return
+	}
+	rh.entries = entries
+	rh.fetched = time.Now()
+}
+
+func (rh *remoteHosts) fetch(ctx context.Context, url string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "tongtu/1.0")
+	resp, err := rh.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", err
+	}
+	return string(body), nil
+}
+
+func parseHosts(text string, out map[string][]net.IP) int {
+	count := 0
+	sc := bufio.NewScanner(strings.NewReader(text))
+	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	for sc.Scan() {
+		line := sc.Text()
+		if i := strings.IndexByte(line, '#'); i >= 0 {
+			line = line[:i]
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		ip := net.ParseIP(fields[0])
+		if ip == nil || ip.To4() == nil || !validIP(ip) {
+			continue
+		}
+		host := normalizeHost(fields[1])
+		if host == "" {
+			continue
+		}
+		if hasIP(out[host], ip.To4()) {
+			continue
+		}
+		out[host] = append(out[host], ip.To4())
+		count++
+	}
+	return count
+}
+
+func hasIP(ips []net.IP, ip net.IP) bool {
+	for _, v := range ips {
+		if v.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }

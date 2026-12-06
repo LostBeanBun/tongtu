@@ -1,13 +1,4 @@
 // Package selfcheck 对「加速是否真的生效」做一次端到端体检。
-//
-// 每个域名依次回答四个问题：
-//   - 干净解析能不能拿到 IP（走 DoH，绕开被污染的本地 DNS）
-//   - 解析出来的 IP 上 TCP 443 通不通
-//   - 带真 SNI 直连 HTTPS 通不通（反代名单里的域名，直连本来就该不通）
-//   - 经通途本地代理请求 HTTPS 通不通
-//
-// 命令行（tongtu test）与窗口里的「自检」按钮共用这一份逻辑，只是呈现方式不同：
-// 终端画表格，窗口把同样的结论写进日志卡片。因此这里只产出数据，不做任何排版。
 package selfcheck
 
 import (
@@ -19,7 +10,6 @@ import (
 	"net/url"
 	"strings"
 	"time"
-
 	"tongtu/internal/resolver"
 	"tongtu/internal/rules"
 )
@@ -47,12 +37,8 @@ var DefaultHosts = []string{
 type Verdict int
 
 const (
-	// VerdictOK：加速路径可用（经本地代理请求成功）。本地代理没在跑时，
-	// 直连成功也算可用——此时没有加速可言，但站点本身是通的。
 	VerdictOK Verdict = iota
-	// VerdictDirectOnly：经代理不通，但直连能通。站点能用，但没被加速。
 	VerdictDirectOnly
-	// VerdictFail：两条路都不通（解析失败也算）。
 	VerdictFail
 )
 
@@ -70,17 +56,16 @@ func (v Verdict) Word() string {
 
 // Row 是一个域名的体检结果（纯数据，便于单测与多处复用）。
 type Row struct {
-	Host     string
-	IP       string // 干净解析出的首选 IP（有多个候选时形如 "1.2.3.4 +2"）
-	DNSMs    int64
-	DNSOK    bool
-	TCP      string // "42ms" / "不可达"
-	TCPOK    bool
-	Direct   string // "HTTP 200" / "失败: 超时"
-	DirectOK bool
-	Proxy    string // 同上；未测时为空
-	ProxyOK  bool
-	// ProxyTested 报告「经代理」这一列是否真的测了（本地代理没跑时为 false）。
+	Host        string
+	IP          string // 干净解析出的首选 IP（有多个候选时形如 "1.2.3.4 +2"）
+	DNSMs       int64
+	DNSOK       bool
+	TCP         string // "42ms" / "不可达"
+	TCPOK       bool
+	Direct      string // "HTTP 200" / "失败: 超时"
+	DirectOK    bool
+	Proxy       string // 同上；未测时为空
+	ProxyOK     bool
 	ProxyTested bool
 	MITM        string // "✓" / "–" / "未启用"
 	Verdict     Verdict
@@ -135,9 +120,6 @@ func Summary(rows []Row) string {
 		s += fmt.Sprintf(" · %d 不通", fail)
 	}
 	if untested == len(rows) {
-		// 「没测经代理」有两种完全不同的原因，不能都怪代理：代理真没跑，
-		// 或者压根没解析出来（例如域名不存在）。解析全失败时还说
-		// 「本地代理未运行」会把排查方向带偏（代理其实开着）。
 		if noDNS == len(rows) {
 			s += "（解析失败，未测经代理）"
 		} else {
@@ -176,12 +158,8 @@ func (p *Prober) probe(ctx context.Context, host string) Row {
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-
 	r := Row{Host: host, MITM: mitmMark(p.MITMOn, p.MITMPatterns, host)}
-
 	t0 := time.Now()
-	// 用 LookupAll：与代理一致（静态/远程优选 + 多端点并查，且不回退系统 DNS，
-	// 避免在污染窗口下展示假 IP）。
 	ips := p.Res.LookupAll(ctx, host)
 	r.DNSMs = time.Since(t0).Milliseconds()
 	if len(ips) == 0 {
@@ -194,7 +172,6 @@ func (p *Prober) probe(ctx context.Context, host string) Row {
 	if len(ips) > 1 {
 		r.IP = fmt.Sprintf("%s +%d", ips[0], len(ips)-1)
 	}
-
 	t1 := time.Now()
 	if conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(ips[0].String(), "443")); err == nil {
 		r.TCPOK = true
@@ -203,8 +180,6 @@ func (p *Prober) probe(ctx context.Context, host string) Row {
 	} else {
 		r.TCP = "不可达"
 	}
-
-	// 直连（真 SNI）能不能通：反代名单就是为「不通」的域名准备的。
 	if s, err := httpsDirect(ctx, host); err != nil {
 		r.Direct = "失败: " + shortErr(err)
 	} else {
@@ -218,7 +193,6 @@ func (p *Prober) probe(ctx context.Context, host string) Row {
 			r.ProxyOK, r.Proxy = true, s
 		}
 	}
-
 	switch {
 	case r.ProxyOK:
 		r.Verdict = VerdictOK
@@ -232,7 +206,6 @@ func (p *Prober) probe(ctx context.Context, host string) Row {
 	return r
 }
 
-// mitmMark 标注该域名会不会走无 SNI 反代：✓ 走、– 直连（配置里没开反代时统一显示「未启用」）。
 func mitmMark(mitmOn bool, patterns []string, host string) string {
 	if !mitmOn {
 		return "未启用"
@@ -243,7 +216,6 @@ func mitmMark(mitmOn bool, patterns []string, host string) string {
 	return "–"
 }
 
-// httpsDirect 直接（不经代理、带真 SNI）发一次 HTTPS 请求，成功返回 HTTP 状态描述。
 func httpsDirect(ctx context.Context, host string) (string, error) {
 	client := &http.Client{
 		Transport: &http.Transport{
@@ -258,7 +230,6 @@ func httpsDirect(ctx context.Context, host string) (string, error) {
 	return doHTTPS(ctx, client, host)
 }
 
-// httpsViaProxy 通过本地代理发起一次 HTTPS 请求，成功返回 HTTP 状态描述。
 func httpsViaProxy(ctx context.Context, proxyAddr, host string) (string, error) {
 	u, err := url.Parse("http://" + proxyAddr)
 	if err != nil {

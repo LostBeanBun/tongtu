@@ -1,6 +1,5 @@
 //go:build !windows && !darwin && !linux
 
-// 非 Windows 平台的占位实现，保证交叉编译与单元测试可在其他平台进行。
 package sysproxy
 
 import "errors"
@@ -32,11 +31,8 @@ func Enable(addr string) (*Values, error) { return nil, ErrUnsupported }
 type Outcome int
 
 const (
-	// Restored 表示已按原值还原系统代理。
 	Restored Outcome = iota
-	// NotHeld 表示系统代理不归我们管，注册表未被改动。
 	NotHeld
-	// DisabledDeadProxy 表示状态文件损坏，只关掉了指向失效本地端口的代理。
 	DisabledDeadProxy
 )
 

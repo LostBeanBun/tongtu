@@ -8,11 +8,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-
 	"tongtu/internal/mitm"
 )
 
-// openPath 用系统默认程序打开文件或目录。
 func openPath(path string) error {
 	opener := "xdg-open"
 	if runtime.GOOS == "darwin" {
@@ -21,10 +19,8 @@ func openPath(path string) error {
 	return exec.Command(opener, path).Start()
 }
 
-// openInNotepad 在非 Windows 平台退化为默认程序打开。
 func openInNotepad(path string) error { return openPath(path) }
 
-// openLocation 在非 Windows 平台打开所在目录（macOS 用 open -R 选中文件）。
 func openLocation(path string) error {
 	if runtime.GOOS == "darwin" {
 		return exec.Command("open", "-R", path).Start()
@@ -32,9 +28,12 @@ func openLocation(path string) error {
 	return openPath(filepath.Dir(path))
 }
 
-// notifyError 弹出提示框（macOS 用 osascript，Linux 依次尝试 zenity / kdialog / notify-send，兜底写日志）。
 func notifyError(title, msg string) {
 	log.Printf("[%s] %s", title, msg)
+	if HostAlert != nil {
+		HostAlert.Notify(title, msg)
+		return
+	}
 	switch runtime.GOOS {
 	case "darwin":
 		script := `display alert "` + escapeAppleScript(title) + `" message "` + escapeAppleScript(msg) + `" as warning`
@@ -54,10 +53,14 @@ func notifyError(title, msg string) {
 	}
 }
 
-// ensureCertForMITM 确保无 SNI 反代所需的根证书已安装（未装时先问再装）。
-func ensureCertForMITM(dir string) (bool, error) {
+// EnsureCert 确保根证书已安装；未安装时先询问用户。托盘菜单与窗口/面板的
+// 「无 SNI 反代」开关共用这一个入口，macOS 上询问走宿主注入的原生 NSAlert。
+func EnsureCert(dir string) (bool, error) {
 	return mitm.EnsureInstalled(dir, func(prompt string) bool {
 		msg := prompt + "\n\n是否现在安装？"
+		if HostAlert != nil {
+			return HostAlert.Confirm("通途 Tongtu — 安装根证书", msg)
+		}
 		switch runtime.GOOS {
 		case "darwin":
 			script := `display dialog "` + escapeAppleScript(msg) +

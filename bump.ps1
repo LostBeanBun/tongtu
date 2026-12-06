@@ -1,4 +1,4 @@
-# bump.ps1 — 统一修改版本号（VERSION 文件 + cmd/tongtu/version.go）
+# bump.ps1 — 统一修改版本号（VERSION 文件 + cmd/tongtu/root.go）
 #
 # 用法:
 #   .\bump.ps1 patch      # 0.0.1 -> 0.0.2   修 bug、小改动、文档整理
@@ -21,7 +21,7 @@ $ErrorActionPreference = "Stop"
 
 $root = $PSScriptRoot
 $versionFile = Join-Path $root "VERSION"
-$versionGo = Join-Path $root "cmd\tongtu\version.go"
+$versionGo = Join-Path $root "cmd\tongtu\root.go"
 
 if (-not (Test-Path $versionFile)) { throw "找不到 $versionFile" }
 if (-not (Test-Path $versionGo)) { throw "找不到 $versionGo" }
@@ -47,14 +47,14 @@ if ($new -eq $current) { throw "版本号没有变化: $current" }
 # Set-Content 会补 CRLF，既产生无意义的 diff，也会被 git diff --check 判成行尾空白。
 [System.IO.File]::WriteAllText($versionFile, $new, [System.Text.Encoding]::ASCII)
 
-# 同步 version.go 里的默认值（保留其余内容与缩进）
+# 同步 root.go 里的默认值（保留其余内容与缩进）
 $go = Get-Content $versionGo -Raw
 $newGo = [regex]::Replace($go, 'var Version = "\d+\.\d+\.\d+"', "var Version = `"$new`"")
-if ($newGo -eq $go) { throw "没能在 version.go 里找到 var Version 声明" }
+if ($newGo -eq $go) { throw "没能在 root.go 里找到 var Version 声明" }
 Set-Content -Path $versionGo -Value $newGo -Encoding UTF8 -NoNewline
 
 Write-Host "版本号: $current -> $new" -ForegroundColor Green
-Write-Host "  已更新 VERSION 与 cmd\tongtu\version.go" -ForegroundColor Gray
+Write-Host "  已更新 VERSION 与 cmd\tongtu\root.go" -ForegroundColor Gray
 Write-Host ""
 Write-Host "别忘了：" -ForegroundColor Yellow
 Write-Host "  1. 在 CHANGELOG.md 顶部补这一版的条目"

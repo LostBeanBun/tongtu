@@ -23,7 +23,6 @@ func loginKeychainPath() string {
 func installedPlatform(ca *CA) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-
 	args := []string{"find-certificate", "-a", "-Z", "-c", "Tongtu Local CA"}
 	if kc := loginKeychainPath(); kc != "" {
 		args = append(args, kc)
@@ -35,7 +34,6 @@ func installedPlatform(ca *CA) (bool, error) {
 	if !strings.Contains(strings.ToUpper(string(out)), ca.Thumbprint()) {
 		return false, nil
 	}
-	// 再用 verify-cert 确认该证书确实已被设为受信任根证书
 	certPath, _ := CertPaths(ca.dir)
 	if _, statErr := os.Stat(certPath); statErr == nil {
 		if vErr := exec.CommandContext(ctx, "security", "verify-cert", "-c", certPath).Run(); vErr != nil {

@@ -46,7 +46,6 @@ func TestCompareInvalid(t *testing.T) {
 	}
 }
 
-// releaseServer 返回一个假的 GitHub API：latest 路径按给定状态码与响应体返回。
 func releaseServer(t *testing.T, status int, body string) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -66,7 +65,6 @@ func TestCheckNewer(t *testing.T) {
 	body := `{"tag_name":"v0.4.1","html_url":"https://github.com/owner/name/releases/tag/v0.4.1","published_at":"2026-10-20T10:00:00Z"}`
 	srv := releaseServer(t, http.StatusOK, body)
 	defer srv.Close()
-
 	c := Checker{BaseURL: srv.URL, Repo: "owner/name", Client: srv.Client()}
 	res, err := c.Check(context.Background(), "0.4.0")
 	if err != nil {
@@ -93,7 +91,6 @@ func TestCheckSameVersion(t *testing.T) {
 	body := `{"tag_name":"0.4.0","html_url":"https://example.test/r"}`
 	srv := releaseServer(t, http.StatusOK, body)
 	defer srv.Close()
-
 	res, err := Checker{BaseURL: srv.URL, Repo: "owner/name", Client: srv.Client()}.Check(context.Background(), "v0.4.0")
 	if err != nil {
 		t.Fatalf("检查失败: %v", err)
@@ -109,7 +106,6 @@ func TestCheckSameVersion(t *testing.T) {
 func TestCheckNoRelease(t *testing.T) {
 	srv := releaseServer(t, http.StatusNotFound, `{"message":"Not Found"}`)
 	defer srv.Close()
-
 	_, err := Checker{BaseURL: srv.URL, Repo: "owner/name", Client: srv.Client()}.Check(context.Background(), "0.4.0")
 	if !errors.Is(err, ErrNoRelease) {
 		t.Fatalf("404 应返回 ErrNoRelease，实际 %v", err)
@@ -119,7 +115,6 @@ func TestCheckNoRelease(t *testing.T) {
 func TestCheckRateLimited(t *testing.T) {
 	srv := releaseServer(t, http.StatusForbidden, `{"message":"API rate limit exceeded"}`)
 	defer srv.Close()
-
 	_, err := Checker{BaseURL: srv.URL, Repo: "owner/name", Client: srv.Client()}.Check(context.Background(), "0.4.0")
 	if err == nil || !strings.Contains(err.Error(), "限流") {
 		t.Fatalf("403 应提示限流，实际 %v", err)
@@ -129,7 +124,6 @@ func TestCheckRateLimited(t *testing.T) {
 func TestCheckServerError(t *testing.T) {
 	srv := releaseServer(t, http.StatusInternalServerError, `{}`)
 	defer srv.Close()
-
 	_, err := Checker{BaseURL: srv.URL, Repo: "owner/name", Client: srv.Client()}.Check(context.Background(), "0.4.0")
 	if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
 		t.Fatalf("500 应报告状态码，实际 %v", err)
@@ -152,12 +146,10 @@ func TestCheckBadPayload(t *testing.T) {
 	}
 }
 
-// TestCheckNetworkError 覆盖断网：错误里要带「无法连接 GitHub」，别丢一个裸的 URL 错误。
 func TestCheckNetworkError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	url := srv.URL
 	srv.Close() // 先关掉，制造连接失败
-
 	_, err := Checker{BaseURL: url, Repo: "owner/name", Client: &http.Client{}}.Check(context.Background(), "0.4.0")
 	if err == nil || !strings.Contains(err.Error(), "无法连接 GitHub") {
 		t.Fatalf("连接失败应给出可读提示，实际 %v", err)

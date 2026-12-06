@@ -12,7 +12,6 @@ import (
 	"time"
 )
 
-// TestMergeBypassKeepsUserEntries 接管时必须保留用户原有的绕过项，同时补齐必需项。
 func TestMergeBypassKeepsUserEntries(t *testing.T) {
 	existing := "*.corp.local;10.*"
 	got := mergeBypass(&existing)
@@ -23,7 +22,6 @@ func TestMergeBypassKeepsUserEntries(t *testing.T) {
 	}
 }
 
-// TestMergeBypassDedupes 已存在的必需项不重复写入。
 func TestMergeBypassDedupes(t *testing.T) {
 	existing := "localhost;intranet"
 	got := mergeBypass(&existing)
@@ -35,7 +33,6 @@ func TestMergeBypassDedupes(t *testing.T) {
 	}
 }
 
-// TestMergeBypassAllPresent 原列表已含全部必需项时逐字返回，不做无谓改写。
 func TestMergeBypassAllPresent(t *testing.T) {
 	existing := "localhost;127.0.0.1;::1;<local>;intranet"
 	if got := mergeBypass(&existing); got != existing {
@@ -43,14 +40,12 @@ func TestMergeBypassAllPresent(t *testing.T) {
 	}
 }
 
-// TestMergeBypassNil 没有原值时使用内置必需项。
 func TestMergeBypassNil(t *testing.T) {
 	if got := mergeBypass(nil); got != "localhost;127.0.0.1;::1;<local>" {
 		t.Errorf("无原值时应用内置列表: %q", got)
 	}
 }
 
-// TestSplitBypass 忽略空白与空项。
 func TestSplitBypass(t *testing.T) {
 	got := splitBypass(" a ; ;b;;")
 	if len(got) != 2 || got[0] != "a" || got[1] != "b" {
@@ -58,15 +53,10 @@ func TestSplitBypass(t *testing.T) {
 	}
 }
 
-// TestDeadLocalProxy 识别「崩溃遗留的典型形态」：代理开着、指向本机回环、端口没人监听。
-//
-// 这是状态文件损坏时唯一能安全做的兜底判断——只在端口确实死了的情况下才关代理，
-// 避免把用户自己正在用的本地代理（Clash 等）关掉。
 func TestDeadLocalProxy(t *testing.T) {
 	on, off := uint(1), uint(0)
 	dead := deadLoopbackAddr(t)
 	live := liveLoopbackAddr(t)
-
 	cases := []struct {
 		name string
 		v    *Values
@@ -88,13 +78,11 @@ func TestDeadLocalProxy(t *testing.T) {
 	}
 }
 
-// TestStateRoundTripAndAtomic 状态文件必须能原样读回，且不留临时文件。
 func TestStateRoundTripAndAtomic(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sysproxy.json")
 	on, server := uint(1), "127.0.0.1:7890"
 	want := stateFile{Saved: Values{ProxyEnable: &on, ProxyServer: &server}, Addr: "127.0.0.1:19180", SavedAt: time.Now()}
-
 	if err := writeState(path, want); err != nil {
 		t.Fatalf("写状态文件失败: %v", err)
 	}
@@ -111,8 +99,6 @@ func TestStateRoundTripAndAtomic(t *testing.T) {
 	}
 }
 
-// TestReadStateCorrupt 半截 JSON 必须被识别成「损坏」，而不是普通的读取错误——
-// 调用方要靠它决定走 disableCorruptState 的兜底。
 func TestReadStateCorrupt(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sysproxy.json")
@@ -127,7 +113,6 @@ func TestReadStateCorrupt(t *testing.T) {
 	}
 }
 
-// deadLoopbackAddr 返回一个「刚才还监听过、现在已经关掉」的回环地址。
 func deadLoopbackAddr(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -139,7 +124,6 @@ func deadLoopbackAddr(t *testing.T) string {
 	return addr
 }
 
-// liveLoopbackAddr 返回一个仍在监听的地址（测试结束自动关闭）。
 func liveLoopbackAddr(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -159,8 +143,6 @@ func liveLoopbackAddr(t *testing.T) string {
 	return ln.Addr().String()
 }
 
-// TestRetargetPlan 代理换口时只改「仍由我们持有」的注册表值，
-// 并保留 ProxyEnable / ProxyOverride 与接管前原值。
 func TestRetargetPlan(t *testing.T) {
 	on := uint(1)
 	savedServer := "127.0.0.1:1080"
@@ -173,7 +155,6 @@ func TestRetargetPlan(t *testing.T) {
 		ProxyServer:   ptr("127.0.0.1:19180"),
 		ProxyOverride: ptr("localhost;<local>"),
 	}
-
 	next, changed := retargetPlan(st, live, "127.0.0.1:19181")
 	if !changed || next == nil {
 		t.Fatal("仍由我们持有时应生成换口计划")
@@ -190,16 +171,13 @@ func TestRetargetPlan(t *testing.T) {
 	if *st.Saved.ProxyServer != savedServer {
 		t.Fatal("接管前原值不应被换口改写")
 	}
-
 	if _, changed := retargetPlan(st, live, "127.0.0.1:19180"); changed {
 		t.Error("地址没变时不应生成换口计划")
 	}
-
 	theirs := &Values{ProxyEnable: &on, ProxyServer: ptr("127.0.0.1:7890")}
 	if _, changed := retargetPlan(st, theirs, "127.0.0.1:19181"); changed {
 		t.Error("系统代理已被其他程序接管时不应改注册表")
 	}
-
 	if _, changed := retargetPlan(nil, live, "127.0.0.1:19181"); changed {
 		t.Error("没有状态文件时不应改注册表")
 	}
@@ -211,7 +189,6 @@ func TestRetargetPlan(t *testing.T) {
 	}
 }
 
-// TestHeldIn 只有「代理开着且地址就是接管地址」才算仍由通途持有。
 func TestHeldIn(t *testing.T) {
 	on, off := uint(1), uint(0)
 	ours, theirs := "127.0.0.1:19180", "127.0.0.1:7890"
@@ -237,8 +214,6 @@ func TestHeldIn(t *testing.T) {
 	}
 }
 
-// TestPlanDisableOwnership 【高2】Disable 的持有校验必须绑在「本轮接管地址」上，
-// 且状态文件的去留按归属决定——多实例先后接管的还原链全靠这两条不出错。
 func TestPlanDisableOwnership(t *testing.T) {
 	off := uint(0)
 	origA, addrA, addrB, clash := "127.0.0.1:1080", "127.0.0.1:19180", "127.0.0.1:19181", "127.0.0.1:7890"
@@ -247,7 +222,6 @@ func TestPlanDisableOwnership(t *testing.T) {
 	}
 	savedA := &Values{ProxyEnable: &off, ProxyServer: ptr(origA)} // A 接管前的原值
 	stA := func() *stateFile { return &stateFile{Saved: *savedA, Addr: addrA} }
-
 	cases := []struct {
 		name       string
 		st         *stateFile
@@ -260,18 +234,10 @@ func TestPlanDisableOwnership(t *testing.T) {
 		wantRemove bool // 是否删除状态文件
 	}{
 		{"单实例正常退出", stA(), savedA, addrA, pointsTo(addrA, 1), true, Restored, true, true},
-
-		// 多实例链（核心）：B 接管后文件被覆盖成「原值=addrA、地址=addrB」。
-		// A 先退出：注册表已是 addrB ≠ A 的本轮地址 → 不动注册表、**不删文件**
-		//（文件里存着 B 退出时要用的原值，删了链就断了）。
 		{"A 先退出：文件已被 B 覆盖", &stateFile{Saved: Values{ProxyServer: ptr(addrA)}, Addr: addrB},
 			savedA, addrA, pointsTo(addrB, 1), true, NotHeld, false, false},
-
-		// B 后退出（其文件已被 A 的旧实现删掉的场景）：没有文件也不能跳过校验——
-		// 注册表指向的若已不是 B 的本轮地址，绝不能把死地址当原值还原回去。
 		{"B 后退出：无文件也不跳过校验", nil,
 			&Values{ProxyServer: ptr(addrA)}, addrB, pointsTo(clash, 1), true, NotHeld, false, false},
-
 		{"用户手动关掉了代理", stA(), savedA, addrA, pointsTo(addrA, off), true, NotHeld, false, true},
 		{"被其他程序接管", stA(), savedA, addrA, pointsTo(clash, 1), true, NotHeld, false, true},
 		{"读不到注册表时按原值还原", stA(), savedA, addrA, nil, false, Restored, true, true},
@@ -296,8 +262,6 @@ func TestPlanDisableOwnership(t *testing.T) {
 	}
 }
 
-// TestPeerHoldsSystemProxy 「同袍实例正持有系统代理」的三条件缺一不可：
-// 少任何一个都会导致误抢（还原链被覆盖）或误拒（用户永远接管不上）。
 func TestPeerHoldsSystemProxy(t *testing.T) {
 	on := uint(1)
 	addrA, addrB := "127.0.0.1:19180", "127.0.0.1:19181"
@@ -307,7 +271,6 @@ func TestPeerHoldsSystemProxy(t *testing.T) {
 	peerSt := &stateFile{Addr: addrB}
 	alwaysListen := func(string) bool { return true }
 	neverListen := func(string) bool { return false }
-
 	if !peerHoldsSystemProxy(pointsTo(addrB), peerSt, addrA, alwaysListen) {
 		t.Error("注册表指向同袍地址且它仍在监听：应判定为同袍持有（本轮不接管）")
 	}

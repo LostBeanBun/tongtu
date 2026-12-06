@@ -31,7 +31,6 @@ func TestSummaryCounts(t *testing.T) {
 }
 
 func TestSummaryNotesProxyDown(t *testing.T) {
-	// 代理没跑的真实形态：解析成功（DNSOK=true）、直连通、没做经代理测试。
 	rows := []Row{
 		{Host: "a", Verdict: VerdictOK, DNSOK: true},
 		{Host: "b", Verdict: VerdictOK, DNSOK: true},
@@ -45,8 +44,6 @@ func TestSummaryNotesProxyDown(t *testing.T) {
 	}
 }
 
-// TestSummaryNotesResolveFailure 覆盖「没测经代理」的另一种原因：解析全失败。
-// 此时本地代理可能正开着，摘要若还说「本地代理未运行」会把排查方向带偏。
 func TestSummaryNotesResolveFailure(t *testing.T) {
 	rows := []Row{
 		{Host: "nope1.example", Verdict: VerdictFail, DNSOK: false},

@@ -1,16 +1,35 @@
-// 通途（Tongtu）：面向境内网络的 Steam / GitHub 加速工具（独立实现，仅供个人学习使用）。
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 
+	"tongtu/internal/app"
+	"tongtu/internal/autostart"
 	"tongtu/internal/config"
+	"tongtu/internal/control"
+	"tongtu/internal/mitm"
+	"tongtu/internal/resolver"
+	"tongtu/internal/selfcheck"
+	"tongtu/internal/sysproxy"
+	"tongtu/internal/tray"
+	"tongtu/internal/units"
+	"tongtu/internal/update"
 )
 
 var flagConfig string
@@ -23,32 +42,19 @@ var rootCmd = &cobra.Command{
   - 系统代理模式（默认开启）：接管浏览器流量（无需管理员权限、无需证书）
   - 无 SNI 反代（默认关闭）：本地解密被封域名、出站剥离 SNI（需先安装本地根证书）
 
-不带任何子命令直接运行（例如双击 tongtu.exe）等同于执行 tongtu start：
-默认只接管系统代理，不需要任何额外准备；反代可在托盘 / 窗口里按需打开。
-启动后所有可配置项都在系统托盘的右键菜单里。
-
-本项目仅供个人学习与技术研究使用，请勿用作其他用途（详见 README 的「使用范围与免责声明」）。
-本程序是自由软件，按 GNU GPL v3.0 授权（Copyright (C) 2026 Tongtu authors），
-对任何人提供且不附任何担保；第三方组件与致谢见 THIRD-PARTY.md。`,
+不带任何子命令直接运行（例如双击 tongtu.exe）等同于执行 tongtu start。`,
 	SilenceUsage:  true,
 	SilenceErrors: true,
 }
 
 func init() {
-	// 关闭 cobra 内置的「mousetrap」保护。
-	// 该保护在检测到进程由资源管理器（即双击 exe）启动时，会打印
-	// 「This is a command line tool. / You need to open cmd.exe and run it from there.」
-	// 并直接 os.Exit(1)——这会让「双击即开启」完全失效（双击时父进程名正是 explorer.exe）。
-	// 通途本就希望双击直接启动（等同 start），因此必须关闭它。回归测试见 root_test.go。
 	cobra.MousetrapHelpText = ""
-
-	// --config 是契约里的全局标志（README「1.0 兼容性承诺」），与其它持久标志
-	// 一样在 init 里注册：注册一次、随进程存活，契约测试才能在不执行 Execute
-	// 的前提下断言它存在（见 contract_test.go）。
 	rootCmd.PersistentFlags().StringVar(&flagConfig, "config", "", "配置文件路径（默认 %APPDATA%\\tongtu\\config.yaml）")
 }
 
-// Execute 运行 CLI 并返回退出码。
+func main() { setDPIAware(); enableDarkMenus(); Execute() }
+
+// Execute 运行 CLI 并在失败时报告错误后退出。
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
 		reportFatal(err)
@@ -56,27 +62,15 @@ func Execute() {
 	}
 }
 
-// reportFatal 报告启动/运行失败。
-//
-// 通途以 GUI 子系统编译：双击启动时没有控制台，往 stderr 打印等于把错误丢进黑洞
-// （以前的实现是靠 mousetrap 判断「由资源管理器启动」然后等用户按回车，但那个回车
-// 窗根本没有地方显示）。这里改为：有控制台（终端运行 / 输出被重定向）就照常打印，
-// 没有就弹一个系统对话框把错误讲清楚。
 func reportFatal(err error) {
-	msg := err.Error()
 	if consoleAvailable() {
-		fmt.Fprintln(os.Stderr, "错误:", msg)
+		fmt.Fprintln(os.Stderr, "错误:", err.Error())
 		return
 	}
-	messageBox("通途 Tongtu — 启动失败", msg, mbOK|mbIconError)
+	messageBox("通途 Tongtu — 启动失败", err.Error(), mbOK|mbIconError)
 }
 
-func loadConfig() (*config.Config, error) {
-	return config.Load(flagConfig)
-}
-
-// configPath 返回本次生效的配置文件路径（--config 优先，否则默认路径）。
-// 用于需要把改动（例如自动换的控制端口）立即写回配置的场景。
+func loadConfig() (*config.Config, error) { return config.Load(flagConfig) }
 func configPath() string {
 	if flagConfig != "" {
 		return flagConfig
@@ -84,11 +78,6 @@ func configPath() string {
 	return config.DefaultPath()
 }
 
-// newLogger 按配置创建 slog logger。
-//
-// 分两路输出，各取所需：
-//   - 控制台与日志文件走标准的结构化文本（time/level/msg/k=v，排查问题要的是原始格式）；
-//   - 日志窗口走显示层（logview.go）：时间只留时分秒、级别用中文并配色（见 windowHandler）。
 func newLogger(cfg *config.Config) *slog.Logger {
 	level := slog.LevelInfo
 	switch strings.ToLower(cfg.Log.Level) {
@@ -115,26 +104,17 @@ func newLogger(cfg *config.Config) *slog.Logger {
 	return slog.New(handlers)
 }
 
-// logFanout 把日志同时写向多个目的地，并**忽略单个目的地的写失败**。
-//
-// 刻意不用 io.MultiWriter：它在第一个出错的目的地上就停下。而通途以 GUI 子系统编译，
-// 双击启动时 os.Stderr 正是一个无效句柄（没有控制台），从终端启动又会在界面就绪后
-// 主动脱离控制台——这两种情况下若把 os.Stderr 排在前面，日志窗口和日志文件就会一个
-// 字都收不到（表现为「日志窗口空白」）。这里逐个写、谁失败都无所谓。
 type logFanout []io.Writer
 
 func (f logFanout) Write(p []byte) (int, error) {
 	for _, w := range f {
-		if w == nil {
-			continue
+		if w != nil {
+			_, _ = w.Write(p)
 		}
-		_, _ = w.Write(p)
 	}
 	return len(p), nil
 }
 
-// openLogFile 打开日志文件并套上轮转（超过上限自动换新文件，见 logfile.go）。
-// path 是完整路径（由 config.LogFilePath 解析，可能是数据目录里的 tongtu.log）。
 func openLogFile(path string) (io.Writer, error) {
 	if err := config.EnsureDir(); err != nil {
 		return nil, err
@@ -142,15 +122,586 @@ func openLogFile(path string) (io.Writer, error) {
 	return newRotatingLog(path, logMaxBytes, logKeepFiles)
 }
 
-func humanBytes(n int64) string {
-	const unit = 1024
-	if n < unit {
-		return fmt.Sprintf("%d B", n)
+const (
+	logMaxBytes  = 5 << 20
+	logKeepFiles = 3
+)
+
+type rotatingLog struct {
+	path string
+	max  int64
+	keep int
+	mu   sync.Mutex
+	f    *os.File
+	size int64
+}
+
+func newRotatingLog(path string, max int64, keep int) (*rotatingLog, error) {
+	if max <= 0 {
+		max = logMaxBytes
 	}
-	div, exp := int64(unit), 0
-	for v := n / unit; v >= unit; v /= unit {
-		div *= unit
-		exp++
+	if keep < 0 {
+		keep = 0
 	}
-	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGT"[exp])
+	w := &rotatingLog{path: path, max: max, keep: keep}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	w.f = f
+	if fi, err := f.Stat(); err == nil {
+		w.size = fi.Size()
+		if w.size >= w.max {
+			w.rotate()
+		}
+	}
+	return w, nil
+}
+
+func (w *rotatingLog) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.f == nil {
+		return len(p), nil
+	}
+	if w.size > 0 && w.size+int64(len(p)) > w.max {
+		w.rotate()
+	}
+	n, err := w.f.Write(p)
+	w.size += int64(n)
+	return n, err
+}
+
+func (w *rotatingLog) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.f == nil {
+		return nil
+	}
+	err := w.f.Close()
+	w.f = nil
+	return err
+}
+
+func (w *rotatingLog) rotate() {
+	if w.f != nil {
+		_ = w.f.Close()
+		w.f = nil
+	}
+	if w.keep > 0 {
+		for i := w.keep - 1; i >= 1; i-- {
+			_ = os.Rename(backupName(w.path, i), backupName(w.path, i+1))
+		}
+		_ = os.Rename(w.path, backupName(w.path, 1))
+	} else {
+		_ = os.Remove(w.path)
+	}
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		f, err = os.OpenFile(w.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	}
+	if err != nil {
+		return
+	}
+	w.f, w.size = f, 0
+	if fi, err := f.Stat(); err == nil {
+		w.size = fi.Size()
+	}
+}
+
+func backupName(path string, i int) string { return fmt.Sprintf("%s.%d", path, i) }
+
+// Version 是发行版本号（由 VERSION 与构建参数保持一致）。
+var Version = "1.0.0"
+
+var (
+	flagCheckUpdate bool
+	flagStatusJSON  bool
+)
+
+var versionCmd = &cobra.Command{
+	Use:   "version",
+	Short: "显示版本号（--check 联网检查是否有新版本）",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		fmt.Println("tongtu", Version)
+		if !flagCheckUpdate {
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		res, err := update.Default().Check(ctx, Version)
+		switch {
+		case errors.Is(err, update.ErrNoRelease):
+			fmt.Println("仓库还没有发布版本")
+		case err != nil:
+			return fmt.Errorf("检查更新失败: %w", err)
+		case res.Newer:
+			fmt.Printf("发现新版本 v%s（当前 v%s）\n%s\n", res.Latest, res.Current, res.URL)
+		default:
+			fmt.Printf("已是最新版本（v%s）\n", res.Latest)
+		}
+		return nil
+	},
+}
+
+var stopCmd = &cobra.Command{
+	Use:   "stop",
+	Short: "停止网络加速服务并还原系统代理",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, err := loadConfig()
+		if err != nil {
+			return err
+		}
+		var sendErr error
+		switch control.ProbeControlState(cfg.Control) {
+		case control.PortTongtu:
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if _, err := control.Call(ctx, cfg.Control, "/shutdown", http.MethodPost); err != nil {
+				sendErr = fmt.Errorf("发送停止指令失败: %w", err)
+				fmt.Printf("警告: %v；继续检查遗留状态\n", sendErr)
+			} else {
+				for deadline := time.Now().Add(10 * time.Second); control.Running(cfg.Control) && time.Now().Before(deadline); {
+					time.Sleep(200 * time.Millisecond)
+				}
+				fmt.Println("tongtu 已停止，系统代理已还原（若期间系统代理被其他程序接管，则保留对方的设置）")
+				cancel()
+				return nil
+			}
+			cancel()
+		case control.PortFree:
+		default:
+			fmt.Printf("提示: 控制端口 %s 被其他程序占用，未向其发送停止指令\n", cfg.Control)
+		}
+		if pid, busy := foreignLiveSession(); busy {
+			fmt.Printf("另一个通途实例（pid=%d）仍在运行，已跳过遗留状态清理\n", pid)
+			return sendErr
+		}
+		log := newLogger(cfg)
+		app.RecoverStale(log)
+		if !sysproxy.Active() {
+			if err := autostart.ClearRunOnce(); err != nil {
+				log.Warn("撤掉断电自愈项失败", "err", err)
+			}
+		}
+		if sendErr != nil {
+			fmt.Println("tongtu 可能仍在运行（停止指令未送达），已检查遗留的系统状态")
+			return sendErr
+		}
+		fmt.Println("tongtu 未在运行，已检查并清理遗留的系统状态")
+		return nil
+	},
+}
+
+var statusCmd = &cobra.Command{
+	Use:   "status",
+	Short: "查看运行状态",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, err := loadConfig()
+		if err != nil {
+			return err
+		}
+		switch control.ProbeControlState(cfg.Control) {
+		case control.PortTongtu:
+		case control.PortFree:
+			return fmt.Errorf("tongtu 未在运行")
+		case control.PortForeignHTTP:
+			return fmt.Errorf("tongtu 未在运行（控制端口 %s 被其他 HTTP 程序占用）", cfg.Control)
+		default:
+			return fmt.Errorf("无法确认 tongtu 是否在运行：控制端口 %s 有程序监听，但响应无法识别", cfg.Control)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		body, err := control.Call(ctx, cfg.Control, "/status", "GET")
+		if err != nil {
+			return fmt.Errorf("获取状态失败: %w", err)
+		}
+		if flagStatusJSON {
+			fmt.Println(string(body))
+			return nil
+		}
+		var st app.Status
+		if err := json.Unmarshal(body, &st); err != nil {
+			return err
+		}
+		printStatus(&st)
+		return nil
+	},
+}
+
+func printStatus(st *app.Status) {
+	fmt.Printf("状态:     %s\n", statusWord(st))
+	if st.Paused && st.PauseRemainSec > 0 {
+		fmt.Printf("自动恢复: %s后（%s）\n", units.PauseRemain(st.PauseRemainSec), time.Unix(st.PauseUntil, 0).Format("15:04"))
+	}
+	fmt.Printf("代理监听: %s\n健康度:   %s", st.Listen, healthWord(st.Health))
+	if st.Health.Reason != "" {
+		fmt.Printf("（%s）", st.Health.Reason)
+	}
+	if st.Health.HealCount > 0 || st.Health.RecoverCount > 0 {
+		fmt.Printf(" · 自愈 %d 次 · 网络恢复 %d 次", st.Health.HealCount, st.Health.RecoverCount)
+	}
+	sysTag, mitmTag := onOff(st.SystemProxy), onOff(st.MITM)
+	if st.ProxyNote != "" {
+		sysTag += "（" + st.ProxyNote + "）"
+	}
+	if !st.MITM && st.MITMNote != "" {
+		mitmTag += "（" + st.MITMNote + "）"
+	}
+	fmt.Printf("\n系统代理: %s\n无SNI反代: %s\n服务组:   %v\n流量:     请求 %d | 隧道 %d (活跃 %d) | 上传 %s 下载 %s\nDNS 端点:\n",
+		sysTag, mitmTag, st.Services, st.Proxy.Requests, st.Proxy.Tunnels, st.Proxy.Active, units.Bytes(st.Proxy.BytesOut), units.Bytes(st.Proxy.BytesIn))
+	for _, h := range st.DNS {
+		tag, extra := "[ok]  ", ""
+		switch {
+		case h.OK:
+			if !h.LastOK.IsZero() {
+				extra = " 上次成功 " + h.LastOK.Format("15:04:05")
+			}
+		case h.LastError == "" && h.LastOK.IsZero():
+			tag, extra = "[待测]", "（本次启动尚未使用）"
+		default:
+			tag, extra = "[fail]", " "+h.LastError
+		}
+		fmt.Printf("  %s %s%s\n", tag, h.Endpoint, extra)
+	}
+}
+
+func statusWord(st *app.Status) string {
+	switch {
+	case st.Paused:
+		return "已暂停 (" + formatUptime(st.UptimeSec) + "，可恢复：点窗口 / 面板的开关或托盘「恢复全部加速」)"
+	case st.Running:
+		return "运行中 (" + formatUptime(st.UptimeSec) + ")"
+	}
+	return "已停止"
+}
+
+var healthWords = map[string]string{app.HealthOK: "正常", app.HealthDegraded: "降级", app.HealthHealing: "恢复中", app.HealthPaused: "已暂停", app.HealthStopped: "已停止"}
+
+func healthWord(h app.Health) string {
+	if w, ok := healthWords[h.State]; ok {
+		return w
+	}
+	return "未知"
+}
+
+func formatUptime(sec int64) string {
+	d := time.Duration(sec) * time.Second
+	if d < time.Minute {
+		return fmt.Sprintf("%d 秒", int(d.Seconds()))
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%d 分 %d 秒", int(d.Minutes()), int(d.Seconds())%60)
+	}
+	return fmt.Sprintf("%d 时 %d 分", int(d.Hours()), int(d.Minutes())%60)
+}
+
+var testCmd = &cobra.Command{
+	Use:   "test [域名...]",
+	Short: "测试 DoH 解析与连通性（验证加速效果）",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		cfg, err := loadConfig()
+		if err != nil {
+			return err
+		}
+		hosts := args
+		if len(hosts) == 0 {
+			hosts = selfcheck.DefaultHosts
+		}
+		res := resolver.New(resolver.Config{
+			Endpoints: cfg.DNS.Endpoints, Timeout: cfg.DNSTimeout(),
+			CacheMin: time.Duration(cfg.DNS.CacheMinSec) * time.Second, CacheMax: time.Duration(cfg.DNS.CacheMaxSec) * time.Second,
+			RemoteHosts: cfg.DNS.RemoteHosts, StaticHosts: cfg.DNS.StaticHosts,
+		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		listen, mitmOn, patterns := probeTargets(cfg, runningStatus(cfg))
+		proxyUp := control.Running(listen)
+		if proxyUp {
+			fmt.Printf("检测到本地代理 %s，额外测试经代理的 HTTPS 访问\n\n", listen)
+		} else {
+			fmt.Print("本地代理未运行，仅测试解析与直连（可先执行 tongtu start 再测）\n\n")
+		}
+		p := &selfcheck.Prober{Res: res, Listen: listen, ProxyUp: proxyUp, MITMOn: mitmOn, MITMPatterns: patterns, Timeout: 20 * time.Second}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		rows := p.Run(ctx, hosts)
+		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(w, "结论\t域名\t解析IP(干净)\tDNS\tTCP:443\t直连HTTPS\t经代理\t无SNI反代")
+		for _, r := range rows {
+			ip, dns, tcp, direct, proxy := r.IP, "-", "-", r.Direct, r.Proxy
+			if !r.DNSOK {
+				ip, dns = "-", "失败"
+			} else {
+				dns, tcp = fmt.Sprintf("%dms", r.DNSMs), r.TCP
+			}
+			if !r.ProxyTested {
+				proxy = "-"
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", r.Verdict.Word(), r.Host, ip, dns, tcp, direct, proxy, r.MITM)
+		}
+		if err := w.Flush(); err != nil {
+			return err
+		}
+		fmt.Println("\n结论: " + selfcheck.Summary(rows))
+		return nil
+	},
+}
+
+func runningStatus(cfg *config.Config) *app.Status {
+	if control.ProbeControlState(cfg.Control) != control.PortTongtu {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	body, err := control.Call(ctx, cfg.Control, "/status", "GET")
+	if err != nil {
+		return nil
+	}
+	var st app.Status
+	if json.Unmarshal(body, &st) != nil {
+		return nil
+	}
+	return &st
+}
+
+func probeTargets(cfg *config.Config, st *app.Status) (listen string, mitmOn bool, patterns []string) {
+	listen, mitmOn = cfg.Listen, cfg.MITM.Enabled
+	if st != nil && st.Listen != "" {
+		listen, mitmOn = st.Listen, st.MITM
+	}
+	return listen, mitmOn, cfg.MITMPatterns()
+}
+
+func watchConfigFile(ctx context.Context, a *app.App, path string, log *slog.Logger) {
+	last, lastErr := configStamp(path), ""
+	tick := time.NewTicker(2 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		st := configStamp(path)
+		if st == last {
+			continue
+		}
+		time.Sleep(400 * time.Millisecond)
+		if configStamp(path) != st {
+			continue
+		}
+		last = st
+		next, err := config.Load(path)
+		if err != nil {
+			if msg := err.Error(); msg != lastErr {
+				lastErr = msg
+				log.Error("配置文件有误，本次改动未生效（继续使用原来的规则）", "err", err)
+			}
+			continue
+		}
+		lastErr = ""
+		if changed, err := a.ReloadRules(next); err != nil {
+			log.Warn("重新应用配置失败（继续使用原来的规则）", "err", err)
+		} else if changed {
+			log.Info("配置已热生效", "services", next.Services, "自定义域名", len(next.ProxyPatterns()), "反代域名", len(next.MITMPatterns()))
+		}
+	}
+}
+
+func configStamp(path string) string {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	return fi.ModTime().Format(time.RFC3339Nano) + "|" + strconv.FormatInt(fi.Size(), 10)
+}
+
+func checkUpdateDialog(log *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if log != nil {
+		log.Info("正在检查更新…")
+	}
+	res, err := update.Default().Check(ctx, Version)
+	switch {
+	case errors.Is(err, update.ErrNoRelease):
+		messageBox("通途 Tongtu — 检查更新", "仓库还没有发布版本。\n\n当前版本 v"+Version, mbOK|mbIconInformation|mbTopMost)
+	case err != nil:
+		if log != nil {
+			log.Warn("检查更新失败", "err", err)
+		}
+		messageBox("通途 Tongtu — 检查更新失败", err.Error()+"\n\n请检查网络后重试。", mbOK|mbIconError|mbTopMost)
+	case res.Newer:
+		msg := fmt.Sprintf("当前 v%s，最新 v%s。\n\n是否打开下载页面？", res.Current, res.Latest)
+		if messageBox("通途 Tongtu — 发现新版本", msg, mbYesNo|mbIconQuestion|mbSetForeground|mbTopMost) != messageBoxYes {
+			return
+		}
+		if err := tray.OpenPath(res.URL); err != nil {
+			messageBox("通途 Tongtu — 打开下载页失败", err.Error()+"\n\n请手动打开：\n"+res.URL, mbOK|mbIconError)
+		}
+	default:
+		messageBox("通途 Tongtu — 检查更新", "已是最新版本（v"+res.Latest+"）。", mbOK|mbIconInformation|mbTopMost)
+	}
+}
+
+var autostartCmd = &cobra.Command{Use: "autostart", Short: "管理开机自启"}
+var autostartOnCmd = &cobra.Command{
+	Use: "on", Short: "开启开机自启",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		exe, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("无法确定程序路径: %w", err)
+		}
+		if abs, err := filepath.Abs(exe); err == nil {
+			exe = abs
+		}
+		cmdLine := autostart.CommandLine(exe)
+		if err := autostart.EnableRun(cmdLine); err != nil {
+			return err
+		}
+		fmt.Printf("已开启开机自启（当前用户，登录时启动）\n  命令: %s\n", cmdLine)
+		return nil
+	},
+}
+var autostartOffCmd = &cobra.Command{
+	Use: "off", Short: "关闭开机自启",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		if err := autostart.DisableRun(); err != nil {
+			return fmt.Errorf("关闭开机自启时出错: %w", err)
+		}
+		fmt.Println("已关闭开机自启")
+		return nil
+	},
+}
+var autostartStatusCmd = &cobra.Command{
+	Use: "status", Short: "查看开机自启状态",
+	RunE: func(cmd *cobra.Command, args []string) error {
+		info, err := autostart.Query()
+		if err != nil {
+			return err
+		}
+		if info.RunCmd != "" {
+			fmt.Printf("开机自启: 开（当前用户）\n  命令: %s\n", info.RunCmd)
+		} else {
+			fmt.Println("开机自启: 关")
+		}
+		return nil
+	},
+}
+
+var certCmd = &cobra.Command{Use: "cert", Short: "管理「无 SNI 反代」的本地根证书"}
+var certInstallCmd = &cobra.Command{Use: "install", Short: "生成（如不存在）并安装本地根证书", RunE: func(*cobra.Command, []string) error { return runCertCmd("install") }}
+var certUninstallCmd = &cobra.Command{Use: "uninstall", Short: "从当前用户存储移除本地根证书（幂等）", RunE: func(*cobra.Command, []string) error { return runCertCmd("uninstall") }}
+var certStatusCmd = &cobra.Command{Use: "status", Short: "查看证书状态", RunE: func(*cobra.Command, []string) error { return runCertCmd("status") }}
+
+func runCertCmd(op string) error {
+	ca, err := mitm.LoadOrCreate(config.Dir())
+	if err != nil {
+		return err
+	}
+	switch op {
+	case "install":
+		if ok, _ := mitm.Installed(ca); ok {
+			fmt.Println("本地根证书已安装（无需重复操作）")
+		} else if err := mitm.Install(ca); err != nil {
+			return err
+		} else {
+			fmt.Println("已安装本地根证书到当前用户存储 ✓")
+		}
+	case "uninstall":
+		if err := mitm.Uninstall(ca); err != nil {
+			return err
+		}
+		fmt.Println("已移除本地根证书（如从未安装则无影响）")
+		return nil
+	case "status":
+		if ok, err := mitm.Installed(ca); err != nil {
+			return err
+		} else if ok {
+			fmt.Println("状态: 已安装 ✓")
+		} else {
+			fmt.Println("状态: 未安装（无 SNI 反代不会启用）")
+		}
+	}
+	printCertInfo(ca)
+	return nil
+}
+
+func printCertInfo(ca *mitm.CA) {
+	certPath, keyPath := mitm.CertPaths(config.Dir())
+	fmt.Printf("  指纹(SHA1): %s\n  证书:       %s\n  私钥:       %s\n  提示:       Firefox 需在「设置→隐私与安全→证书」手动导入 %s\n",
+		ca.Thumbprint(), certPath, keyPath, certPath)
+}
+
+const recoverSubcommand = "__recover"
+
+var runOnceArmed atomic.Bool
+var (
+	runOnceGet   = autostart.RunOnceCommand
+	runOnceSet   = autostart.SetRunOnce
+	runOnceClear = autostart.ClearRunOnce
+)
+
+func armRunOnce(log *slog.Logger) {
+	self, err := os.Executable()
+	if err != nil {
+		return
+	}
+	want := autostart.RecoverCommand(self)
+	if cur, err := runOnceGet(); err == nil && cur == want {
+		runOnceArmed.Store(true)
+		return
+	}
+	if err := runOnceSet(want); err != nil {
+		if log != nil {
+			log.Warn("断电自愈：无法登记重启还原项", "err", err)
+		}
+		return
+	}
+	if !runOnceArmed.Swap(true) && log != nil {
+		log.Info("已登记断电自愈：万一异常掉电，下次登录会自动还原系统代理")
+	}
+}
+
+func disarmRunOnce(log *slog.Logger) {
+	cur, err := runOnceGet()
+	if err != nil || cur == "" {
+		if err == nil {
+			runOnceArmed.Store(false)
+		}
+		return
+	}
+	if err := runOnceClear(); err != nil {
+		if log != nil {
+			log.Warn("断电自愈：撤掉重启还原项失败", "err", err)
+		}
+		return
+	}
+	runOnceArmed.Store(false)
+	guardLog("已撤掉断电自愈项（系统状态已还原）")
+}
+
+var recoverCmd = &cobra.Command{
+	Use: recoverSubcommand, Short: "还原上次异常掉电遗留的系统状态（系统登录时自动调用）", Hidden: true, Args: cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, args []string) error {
+		log := slog.Default()
+		if cfg, err := loadConfig(); err == nil {
+			log = newLogger(cfg)
+		}
+		recycleStaleGuard()
+		app.RecoverStale(log)
+		if !stateActive() {
+			if err := autostart.ClearRunOnce(); err != nil {
+				log.Warn("断电自愈：清理重启还原项失败", "err", err)
+			}
+		}
+		log.Info("断电自愈：已检查并还原上次遗留的系统代理")
+		return nil
+	},
+}
+
+func init() {
+	versionCmd.Flags().BoolVar(&flagCheckUpdate, "check", false, "联网检查 GitHub 上是否有新版本（只检查，不下载）")
+	statusCmd.Flags().BoolVar(&flagStatusJSON, "json", false, "输出原始 JSON")
+	autostartCmd.AddCommand(autostartOnCmd, autostartOffCmd, autostartStatusCmd)
+	certCmd.AddCommand(certInstallCmd, certUninstallCmd, certStatusCmd)
+	rootCmd.AddCommand(versionCmd, stopCmd, statusCmd, testCmd, autostartCmd, certCmd, recoverCmd)
 }

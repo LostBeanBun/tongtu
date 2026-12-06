@@ -9,81 +9,26 @@ import (
 	"testing"
 )
 
-// TestLoadUpgradesOldConfig 旧版（无 version 字段）配置升级时：
-// 用户设置必须保留，新默认值只填补缺失字段，已知的错误值被定点修正。
 func TestLoadUpgradesOldConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	old := "listen: 127.0.0.1:9999\n" +
-		"services: [github]\n" +
-		"log:\n  level: debug\n" +
-		"custom:\n  domains: ['my.site.com']\n" +
-		"dns:\n  endpoints: ['https://1.1.1.1/dns-query', 'https://223.5.5.5/dns-query']\n"
-	if err := os.WriteFile(path, []byte(old), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
+	old := "listen: 127.0.0.1:9999\nservices: [github]\nlog:\n  level: debug\ncustom:\n  domains: ['my.site.com']\ndns:\n  endpoints: ['https://1.1.1.1/dns-query', 'https://223.5.5.5/dns-query']\n"
+	must(t, os.WriteFile(path, []byte(old), 0o644))
 	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if cfg.Version != CurrentVersion {
-		t.Fatalf("版本未升级: %d", cfg.Version)
-	}
-	if cfg.UpgradedFrom != 0 {
-		t.Fatalf("UpgradedFrom 应为 0，实际 %d", cfg.UpgradedFrom)
-	}
-
-	// 用户亲手写下的设置必须原样保留——升级不是「恢复出厂设置」的机会。
-	if cfg.Listen != "127.0.0.1:9999" {
-		t.Errorf("用户端口被改写: %s", cfg.Listen)
-	}
-	if cfg.Log.Level != "debug" {
-		t.Errorf("用户日志级别被改写: %s", cfg.Log.Level)
-	}
-	if len(cfg.Services) != 1 || cfg.Services[0] != "github" {
-		t.Errorf("用户服务组被改写: %v", cfg.Services)
-	}
-	if len(cfg.Custom.Domains) != 1 || cfg.Custom.Domains[0] != "my.site.com" {
-		t.Errorf("用户自定义站点丢失: %v", cfg.Custom.Domains)
-	}
-
-	// 语义修正：只把已知错误的端点换掉，用户自己加的端点保留。
-	for _, ep := range cfg.DNS.Endpoints {
-		if strings.HasSuffix(ep, "223.5.5.5/dns-query") {
-			t.Errorf("旧的错误端点未被替换: %s", ep)
-		}
-	}
-	if !slices.Contains(cfg.DNS.Endpoints, "https://223.5.5.5/resolve") {
-		t.Errorf("修正后的端点缺失: %v", cfg.DNS.Endpoints)
-	}
-	if !slices.Contains(cfg.DNS.Endpoints, "https://1.1.1.1/dns-query") {
-		t.Errorf("用户保留的端点被删: %v", cfg.DNS.Endpoints)
-	}
-
-	// 缺失字段使用新默认值：默认只开系统代理（反代要用户显式开启）。
-	if !cfg.SystemProxy || cfg.MITM.Enabled || len(cfg.MITM.Domains) == 0 {
-		t.Errorf("缺失字段没有取新默认值: system_proxy=%v mitm=%+v",
-			cfg.SystemProxy, cfg.MITM)
-	}
-	if _, err := os.Stat(path + ".v0.bak"); err != nil {
-		t.Fatalf("缺少旧配置备份: %v", err)
-	}
+	must(t, err)
+	check(t, cfg.Version == CurrentVersion && cfg.UpgradedFrom == 0, "版本升级异常")
+	check(t, cfg.Listen == "127.0.0.1:9999" && cfg.Log.Level == "debug" && slices.Equal(cfg.Services, []string{"github"}), "用户配置被改写")
+	check(t, slices.Equal(cfg.Custom.Domains, []string{"my.site.com"}), "用户自定义站点丢失")
+	check(t, !slices.Contains(cfg.DNS.Endpoints, "https://223.5.5.5/dns-query") && slices.Contains(cfg.DNS.Endpoints, "https://223.5.5.5/resolve") && slices.Contains(cfg.DNS.Endpoints, "https://1.1.1.1/dns-query"), "DNS 端点迁移异常")
+	check(t, cfg.SystemProxy && !cfg.MITM.Enabled && len(cfg.MITM.Domains) > 0, "缺失字段没有取新默认值")
+	_, err = os.Stat(path + ".v0.bak")
+	must(t, err)
 	data, _ := os.ReadFile(path)
-	if !strings.Contains(string(data), "version: "+strconv.Itoa(CurrentVersion)) {
-		t.Fatal("新配置未写入版本号")
-	}
-
-	// 再次加载不应重复升级
+	check(t, strings.Contains(string(data), "version: "+strconv.Itoa(CurrentVersion)), "新配置未写入版本号")
 	cfg2, err := Load(path)
-	if err != nil {
-		t.Fatalf("二次 Load: %v", err)
-	}
-	if cfg2.UpgradedFrom != 0 {
-		t.Fatal("不应重复触发升级")
-	}
+	must(t, err)
+	check(t, cfg2.UpgradedFrom == 0, "不应重复触发升级")
 }
 
-// TestLoadUpgradeKeepsVersionedConfig 带版本号的旧配置：保留设置，备份名带旧版本号。
 func TestLoadUpgradeKeepsVersionedConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	old := "version: 3\n" +
@@ -92,14 +37,9 @@ func TestLoadUpgradeKeepsVersionedConfig(t *testing.T) {
 		"services: [steam]\n" +
 		"mitm:\n  enabled: false\n" +
 		"custom:\n  mitm_domains: ['blocked.site.com']\n"
-	if err := os.WriteFile(path, []byte(old), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
+	must(t, os.WriteFile(path, []byte(old), 0o644))
 	cfg, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
+	must(t, err)
 	if cfg.UpgradedFrom != 3 {
 		t.Errorf("UpgradedFrom = %d，期望 3", cfg.UpgradedFrom)
 	}
@@ -114,13 +54,10 @@ func TestLoadUpgradeKeepsVersionedConfig(t *testing.T) {
 	}
 }
 
-// TestLoadRejectsNewerConfig 旧程序遇到新版本配置要明确拒绝，不能读一遍再写回去。
 func TestLoadRejectsNewerConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	old := "version: " + strconv.Itoa(CurrentVersion+1) + "\nlisten: 127.0.0.1:19180\n"
-	if err := os.WriteFile(path, []byte(old), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	must(t, os.WriteFile(path, []byte(old), 0o644))
 	if _, err := Load(path); err == nil {
 		t.Fatal("更高版本的配置应当报错")
 	} else if !strings.Contains(err.Error(), "高于") {
@@ -128,31 +65,21 @@ func TestLoadRejectsNewerConfig(t *testing.T) {
 	}
 }
 
-// TestSaveIsReadableAndAtomic 保存后的配置能被读回，且不残留临时文件。
 func TestSaveIsReadableAndAtomic(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
 	cfg := Default()
 	cfg.Log.Level = "debug"
-	if err := Save(path, cfg); err != nil {
-		t.Fatalf("Save: %v", err)
-	}
-	// 覆盖已存在的文件也要成功（Windows 的 rename 语义容易在这里出问题）。
+	must(t, Save(path, cfg))
 	cfg.Log.Level = "warn"
-	if err := Save(path, cfg); err != nil {
-		t.Fatalf("覆盖 Save: %v", err)
-	}
+	must(t, Save(path, cfg))
 	got, err := Load(path)
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
+	must(t, err)
 	if got.Log.Level != "warn" {
 		t.Fatalf("保存的设置没读回: %s", got.Log.Level)
 	}
 	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	must(t, err)
 	for _, e := range entries {
 		if strings.HasPrefix(e.Name(), ".config-") && strings.HasSuffix(e.Name(), ".tmp") {
 			t.Fatalf("残留临时文件: %s", e.Name())
@@ -160,20 +87,14 @@ func TestSaveIsReadableAndAtomic(t *testing.T) {
 	}
 }
 
-// TestDefaultSanity 关键默认值回归保护。
 func TestDefaultSanity(t *testing.T) {
 	cfg := Default()
 	if cfg.DNS.Endpoints[0] != "https://doh.pub/dns-query" {
 		t.Fatalf("境内端点应排在首位: %s", cfg.DNS.Endpoints[0])
 	}
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("默认配置应通过校验: %v", err)
-	}
+	must(t, cfg.Validate())
 }
 
-// TestDefaultOnlySystemProxy 默认加速方式必须是「不需要任何额外准备」的那一种：
-// 系统代理不需要管理员、不需要装根证书；无 SNI 反代要用户显式开启。
-// 反代名单仍然预置好，用户打开开关后立刻可用（auto_cert 也保留，届时才会提示装证书）。
 func TestDefaultOnlySystemProxy(t *testing.T) {
 	cfg := Default()
 	if !cfg.SystemProxy {
@@ -190,32 +111,22 @@ func TestDefaultOnlySystemProxy(t *testing.T) {
 	}
 }
 
-// TestLogFilePath 锁住「日志默认落盘、可以把文件日志关掉」这条约定：
-//
-//   - 留空 = 用默认值 tongtu.log（落在数据目录里）
-//   - 只写文件名 = 数据目录下的文件
-//   - 带分隔符 = 就当完整路径
-//   - off / none / - = 不写文件日志
 func TestLogFilePath(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("APPDATA", dir)
-
 	cfg := Default()
 	if got := cfg.LogFilePath(); got != filepath.Join(Dir(), "tongtu.log") {
 		t.Errorf("默认应落在数据目录: %q", got)
 	}
-
 	cfg.Log.File = "custom.log"
 	if got := cfg.LogFilePath(); got != filepath.Join(Dir(), "custom.log") {
 		t.Errorf("只写文件名应落在数据目录: %q", got)
 	}
-
 	full := filepath.Join(dir, "somewhere", "x.log")
 	cfg.Log.File = full
 	if got := cfg.LogFilePath(); got != full {
 		t.Errorf("带分隔符应按完整路径处理: %q", got)
 	}
-
 	for _, off := range []string{"off", "OFF", "none", "-", "  "} {
 		cfg.Log.File = off
 		if got := cfg.LogFilePath(); got != "" {
@@ -224,15 +135,11 @@ func TestLogFilePath(t *testing.T) {
 	}
 }
 
-// TestValidateFillsLogFile 空值应回填默认文件名：老配置里 log.file 是空串，
-// 升级后要能自动开始落盘（但不重置其它用户设置）。
 func TestValidateFillsLogFile(t *testing.T) {
 	cfg := Default()
 	cfg.Log.File = ""
 	cfg.Services = []string{"github"} // 用户自定义：不该被改动
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("Validate: %v", err)
-	}
+	must(t, cfg.Validate())
 	if cfg.Log.File != Default().Log.File {
 		t.Errorf("空的 log.file 应回填默认值，实际 %q", cfg.Log.File)
 	}
@@ -241,7 +148,6 @@ func TestValidateFillsLogFile(t *testing.T) {
 	}
 }
 
-// matchAny 判断 host 是否命中任一通配模式（与 rules.matchPattern 同规则：*.a.com 含裸域 a.com）。
 func matchAny(host string, patterns []string) bool {
 	for _, p := range patterns {
 		if strings.HasPrefix(p, "*.") {
@@ -258,10 +164,6 @@ func matchAny(host string, patterns []string) bool {
 	return false
 }
 
-// TestDefaultReverseProxyCoversBlockedHosts 是「必须走无 SNI 反代」名单的契约测试。
-//
-// 名单来自实测（见 CHANGELOG 0.0.1）：这些域名真 SNI 直连会被阻断，
-// 少写一个的后果就是用户打开 Steam 商店/社区一直转圈，所以在这里钉死。
 func TestDefaultReverseProxyCoversBlockedHosts(t *testing.T) {
 	cfg := Default()
 	for _, host := range []string{
@@ -278,16 +180,12 @@ func TestDefaultReverseProxyCoversBlockedHosts(t *testing.T) {
 			t.Errorf("默认反代名单缺少 %s", host)
 		}
 	}
-	// 反向断言：绝不能写成 *.steampowered.com。
-	// login.steampowered.com 剥离 SNI 后握手直接失败（实测 tls: internal error），
-	// 用通配会把本来正常的登录页一起弄坏。
 	if matchAny("login.steampowered.com", cfg.MITM.Domains) {
 		t.Error("默认反代名单不该把 login.steampowered.com 卷进来（别写 *.steampowered.com）")
 	}
 	if matchAny("checkout.steampowered.com", cfg.MITM.Domains) {
 		t.Error("checkout.steampowered.com 直连可用，不该反代")
 	}
-	// 兜底 IP：这几个域名的干净 DoH 答案不可达，没有兜底就只有超时。
 	for _, host := range []string{
 		"steamcommunity.com",
 		"www.steamcommunity.com",
@@ -301,56 +199,18 @@ func TestDefaultReverseProxyCoversBlockedHosts(t *testing.T) {
 	}
 }
 
-// TestCustomPatterns 自定义站点：规范化（小写 / 去空白 / 去重）与两套模式列表的合并。
 func TestCustomPatterns(t *testing.T) {
 	cfg := Default()
-	cfg.Custom = CustomConfig{
-		Domains:     []string{"  My.Site.com ", "my.site.com", "*.Example.COM", ""},
-		MITMDomains: []string{"blocked.site.com", "MY.SITE.COM"},
-	}
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("Validate: %v", err)
-	}
-	if got := cfg.Custom.Domains; len(got) != 2 || got[0] != "my.site.com" || got[1] != "*.example.com" {
-		t.Fatalf("custom.domains 未规范化/去重: %v", got)
-	}
-	if got := cfg.Custom.MITMDomains; len(got) != 2 || got[0] != "blocked.site.com" || got[1] != "my.site.com" {
-		t.Fatalf("custom.mitm_domains 未规范化/去重: %v", got)
-	}
-
-	// 反代域名必须同时进白名单，否则流量根本不会经过本地代理。
+	cfg.Custom = CustomConfig{Domains: []string{"  My.Site.com ", "my.site.com", "*.Example.COM", ""}, MITMDomains: []string{"blocked.site.com", "MY.SITE.COM"}}
+	must(t, cfg.Validate())
+	check(t, slices.Equal(cfg.Custom.Domains, []string{"my.site.com", "*.example.com"}), "custom.domains 未规范化/去重: %v", cfg.Custom.Domains)
+	check(t, slices.Equal(cfg.Custom.MITMDomains, []string{"blocked.site.com", "my.site.com"}), "custom.mitm_domains 未规范化/去重: %v", cfg.Custom.MITMDomains)
 	proxy := cfg.ProxyPatterns()
-	wantProxy := map[string]bool{"my.site.com": true, "*.example.com": true, "blocked.site.com": true}
-	if len(proxy) != len(wantProxy) {
-		t.Fatalf("白名单应为 %d 项，实际 %v", len(wantProxy), proxy)
-	}
-	for _, p := range proxy {
-		if !wantProxy[p] {
-			t.Errorf("白名单多了 %q", p)
-		}
-	}
-
-	// 反代名单 = 配置里的 mitm.domains + 自定义 mitm_domains（且不含纯白名单域名）。
+	check(t, len(proxy) == 3 && slices.Contains(proxy, "my.site.com") && slices.Contains(proxy, "*.example.com") && slices.Contains(proxy, "blocked.site.com"), "白名单异常: %v", proxy)
 	mitm := cfg.MITMPatterns()
-	seen := make(map[string]bool, len(mitm))
-	for _, p := range mitm {
-		seen[p] = true
-	}
-	for _, want := range []string{"blocked.site.com", "my.site.com", "*.steamcommunity.com"} {
-		if !seen[want] {
-			t.Errorf("反代名单缺少 %s（实际 %v）", want, mitm)
-		}
-	}
-	if seen["*.example.com"] {
-		t.Error("只加进 custom.domains 的域名不该被反代")
-	}
-	if len(mitm) != len(cfg.MITM.Domains)+2 {
-		t.Errorf("反代名单应为内置 %d 项 + 自定义 2 项，实际 %d 项：%v",
-			len(cfg.MITM.Domains), len(mitm), mitm)
-	}
+	check(t, slices.Contains(mitm, "blocked.site.com") && slices.Contains(mitm, "my.site.com") && slices.Contains(mitm, "*.steamcommunity.com") && !slices.Contains(mitm, "*.example.com") && len(mitm) == len(cfg.MITM.Domains)+2, "反代名单异常: %v", mitm)
 }
 
-// TestCustomPatternsRejected 写错的规则必须在加载时报错，而不是存进去以后永远匹配不上。
 func TestCustomPatternsRejected(t *testing.T) {
 	cases := map[string][]string{
 		"协议头": {"https://my.site.com"},
@@ -367,8 +227,6 @@ func TestCustomPatternsRejected(t *testing.T) {
 	}
 }
 
-// TestNormalizePattern 界面「添加站点」的输入处理：粘贴完整网址也能用，
-// 存进去的仍然是干净的主机名；真正不合法的写法照样报错。
 func TestNormalizePattern(t *testing.T) {
 	ok := map[string]string{
 		"my.site.com":                      "my.site.com",
@@ -390,10 +248,23 @@ func TestNormalizePattern(t *testing.T) {
 			t.Errorf("%q：应规范化为 %q，实际 %q", in, want, got)
 		}
 	}
-
 	for _, in := range []string{"", "   ", "https://", "my.*.site.com", "a b.com", "example.com:80:90"} {
 		if got, err := NormalizePattern(in); err == nil {
 			t.Errorf("%q：应报错，实际得到 %q", in, got)
 		}
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func check(t *testing.T, ok bool, format string, args ...any) {
+	t.Helper()
+	if !ok {
+		t.Fatalf(format, args...)
 	}
 }

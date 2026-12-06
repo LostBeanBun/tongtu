@@ -1,9 +1,4 @@
 // genicon 生成 internal/tray/icon.ico（圆角蓝底 + 白帆黄船的小帆船，16/32/48 三档尺寸）。
-//
-// 用法:
-//
-//	go run ./tools/genicon internal/tray/icon.ico   // 生成 ICO
-//	go run ./tools/genicon preview.png              // 生成 PNG 预览（便于查看效果）
 package main
 
 import (

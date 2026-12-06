@@ -1,14 +1,7 @@
 package config
 
-// README「1.0 兼容性承诺」的配置侧：`version: 5` 与「配置说明」里列出的键
-// 是对外契约——键改名、删除或改变语义必须抬 major。这个文件把 README 的
-// 承诺变成可执行断言：版本号三处一致（代码 / 契约段 / 配置说明样例）、
-// 「配置说明」样例的键集合与 Config 结构体的 yaml 标签逐层相等、
-// 未知键按契约「被忽略、下次保存时丢失」。
-//
-// CLI 侧契约（命令树、全局标志、退出码、数据位置）见 cmd/tongtu/contract_test.go。
-
 import (
+	"gopkg.in/yaml.v3"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,12 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-
-	"gopkg.in/yaml.v3"
 )
 
-// readme 返回仓库根的 README；读不到（例如只拷了包目录）时跳过——
-// 与 version_test.go 读 VERSION 的口径一致。
 func readme(t *testing.T) string {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "README.md"))
@@ -31,7 +20,6 @@ func readme(t *testing.T) string {
 	return string(raw)
 }
 
-// readmeSection 取 heading（整行精确匹配，含前导 #）之后、下一个标题之前的内容。
 func readmeSection(t *testing.T, doc, heading string) string {
 	t.Helper()
 	lines := strings.Split(doc, "\n")
@@ -56,7 +44,6 @@ func readmeSection(t *testing.T, doc, heading string) string {
 	return b.String()
 }
 
-// readmeYamlBlock 取 heading 下第一个 ```yaml 代码块的内容。
 func readmeYamlBlock(t *testing.T, doc, heading string) string {
 	t.Helper()
 	sec := readmeSection(t, doc, heading)
@@ -73,18 +60,12 @@ func readmeYamlBlock(t *testing.T, doc, heading string) string {
 	return rest[:j]
 }
 
-// TestContractConfigVersionPinned 钉住配置版本：代码里的 CurrentVersion、
-// 契约段承诺的 `version: 5`、「配置说明」样例里的 version 三处必须一致。
-// 抬 CurrentVersion 属于破坏性变更（老配置要迁移），必须先改 README 并抬 major。
 func TestContractConfigVersionPinned(t *testing.T) {
 	if CurrentVersion != 5 {
 		t.Errorf("CurrentVersion = %d，README 契约承诺的是 5；"+
 			"改配置版本属于破坏性变更，先改 README「1.0 兼容性承诺」并抬 major", CurrentVersion)
 	}
-
 	doc := readme(t)
-
-	// 契约段里的 `version: 5`
 	sec := readmeSection(t, doc, "### 1.0 兼容性承诺（从 1.0.0 起）")
 	m := regexp.MustCompile("`version: (\\d+)`").FindStringSubmatch(sec)
 	if m == nil {
@@ -92,8 +73,6 @@ func TestContractConfigVersionPinned(t *testing.T) {
 	} else if got, err := strconv.Atoi(m[1]); err != nil || got != CurrentVersion {
 		t.Errorf("README 契约段写的是 version: %s，代码里 CurrentVersion = %d", m[1], CurrentVersion)
 	}
-
-	// 「配置说明」样例里的 version
 	var sample map[string]any
 	if err := yaml.Unmarshal([]byte(readmeYamlBlock(t, doc, "## 配置说明")), &sample); err != nil {
 		t.Fatalf("README 配置说明的 yaml 样例解析失败: %v", err)
@@ -107,9 +86,6 @@ func TestContractConfigVersionPinned(t *testing.T) {
 	}
 }
 
-// TestContractConfigKeysMatchDocs 「配置说明」样例列出的键就是对外契约：
-// 两边逐层比对，README 少写（用户不知道有这个键）或多写（结构体已经没有
-// 这个字段，样例在撒谎）都算契约漂移。新增键必须先写进 README。
 func TestContractConfigKeysMatchDocs(t *testing.T) {
 	doc := readme(t)
 	var sample map[string]any
@@ -119,9 +95,6 @@ func TestContractConfigKeysMatchDocs(t *testing.T) {
 	checkContractKeys(t, "config", sample, reflect.TypeOf(Config{}))
 }
 
-// checkContractKeys 逐层比对 README 样例的键与结构体的 yaml 标签。
-// 只在「字段本身是结构体」时向下递归：map（static_hosts 的域名键）与切片的
-// 内容是取值不是配置键，不该拿来比。
 func checkContractKeys(t *testing.T, path string, doc any, st reflect.Type) {
 	t.Helper()
 	dm, ok := doc.(map[string]any)
@@ -163,9 +136,6 @@ func checkContractKeys(t *testing.T, path string, doc any, st reflect.Type) {
 	}
 }
 
-// TestContractUnknownKeysIgnored 对应契约里的「未知键会被忽略，并在下次保存时
-// 丢失（不要用它存自己的数据）」：老配置里混着已删除的键（例如 v5 移除的
-// hosts 模式）时，加载不能报错；保存后它们自然消失，不会被悄悄写回去。
 func TestContractUnknownKeysIgnored(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	raw := "version: 5\n" +
@@ -175,7 +145,6 @@ func TestContractUnknownKeysIgnored(t *testing.T) {
 	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
 	cfg, err := Load(path)
 	if err != nil {
 		t.Fatalf("未知键不该让加载失败（契约：未知键被忽略）: %v", err)
@@ -187,7 +156,6 @@ func TestContractUnknownKeysIgnored(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 逐个顶层键检查：不能用子串匹配（`hosts:` 会误中 `static_hosts:`）
 	var saved map[string]any
 	if err := yaml.Unmarshal(data, &saved); err != nil {
 		t.Fatalf("保存后的配置解析失败: %v\n%s", err, data)

@@ -1,49 +1,35 @@
-// Package tray 提供系统托盘图标与快捷开关菜单。
-//
-// 托盘右键菜单承载全部可配置项（加速模式、服务组、开机自启等），
-// 每一项都可以即时开关，并且改动会写回 config.yaml。
-//
-// 并发约定：systray 的菜单项不是并发安全的，因此**所有**对菜单项的读写
-// （Check/Uncheck/Checked）都只在 clickLoop 这一个 goroutine 里进行；
-// 定时刷新通过 syncReq 通道请求，而不是直接操作菜单项。
 package tray
 
 import (
 	"errors"
 	"fmt"
+	"fyne.io/systray"
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"time"
-
-	"fyne.io/systray"
-
 	"tongtu/internal/app"
 	"tongtu/internal/autostart"
 	"tongtu/internal/clipboard"
 	"tongtu/internal/icon"
+	"tongtu/internal/units"
 )
 
-// errLastService 表示用户试图关闭最后一个加速服务组。
 var errLastService = errors.New("至少要保留一个加速服务")
 
+// Alert 让宿主界面接管托盘里的提示与确认框：macOS 面板把它换成原生 NSAlert，
+// 与面板内的错误提示同一套外观；为 nil 时使用各平台默认实现。
+type Alert interface {
+	Notify(title, msg string)
+	Confirm(title, msg string) bool
+}
+
+var HostAlert Alert
+
 // Run 启动系统托盘（内部 goroutine 阻塞直至 Exit）。
-// onQuit 在用户点击「退出」时触发，由调用方负责停止服务。
-// ready 在托盘菜单就绪后调用一次（可为 nil）；调用方据此确认「托盘真的可用」，
-// 之后才把界面从控制台窗口换成通途自己的窗口，避免既没有界面又没有托盘。
-// onWindow 为「显示/隐藏窗口」（可为 nil，表示当前平台没有独立窗口，菜单项不出现）。
-// onShow 为「显示窗口」（左键点托盘图标）：与菜单项不同，它只显示、不隐藏——
-// 点击托盘图标的预期是「把界面调出来」，而不是在已经打开时又把它收走。
-// onCheckUpdate 为「检查更新」（可为 nil）：调用方负责联网查询与弹框，托盘只转发点击。
-//
-// 注意：fyne.io/systray 的消息循环（创建托盘窗口并 GetMessage）必须始终运行在同一个
-// 操作系统线程上，否则 Windows 收不到鼠标事件——表现为「托盘图标可见，但左右键无反应」。
-// 这里用 LockOSThread 把本 goroutine 钉在其线程上，保证消息循环不会因 Go 调度迁移线程。
 func Run(a *app.App, onQuit func(), ready func(), onWindow func() error, onShow func() error, onCheckUpdate func()) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-
 	done := make(chan struct{})
 	systray.Run(func() {
 		onReady(a, onQuit, done, onWindow, onShow, onCheckUpdate)
@@ -60,7 +46,6 @@ func Exit() {
 	systray.Quit()
 }
 
-// menu 汇总全部菜单项，便于在单一 goroutine 中统一读写。
 type menu struct {
 	pause    *systray.MenuItem
 	pauseAt  *systray.MenuItem
@@ -78,7 +63,6 @@ type menu struct {
 	quit     *systray.MenuItem
 }
 
-// pausePreset 是「暂停定时」子菜单里的一项：菜单项 + 对应时长。
 type pausePreset struct {
 	item *systray.MenuItem
 	d    time.Duration
@@ -90,25 +74,17 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() erro
 		systray.SetTitle("通途")
 	}
 	systray.SetTooltip("通途（Tongtu）· 网络加速（Steam / GitHub）")
-
 	title := systray.AddMenuItem("通途 网络加速", "右键开关；改动会保存到 config.yaml")
 	title.Disable()
 	systray.AddSeparator()
-
-	// 「暂停 / 恢复」放在最上面：一键撤掉全部对外影响，再点一次原样回来。
-	// 它和下面的三个开关是两种粒度：开关调单项，这里是「全都关掉 / 全都开回来」。
 	pause := systray.AddMenuItem("暂停全部加速", "还原系统代理、关掉无 SNI 反代；进程继续运行，再点一次原样恢复")
-	// 「暂停定时」是子菜单：暂停这件事多了一个「停多久」的维度，摊平成四个菜单项会把
-	// 主菜单撑长；子菜单只在需要时展开。
 	pauseAt := systray.AddMenuItem("暂停定时", "暂停一段时间后自动恢复（也可随时点「恢复全部加速」提前恢复）")
 	systray.AddSeparator()
-
 	m := &menu{
 		pause:   pause,
 		pauseAt: pauseAt,
-		// —— 加速模式 ——
-		sys:  systray.AddMenuItemCheckbox("系统代理模式", "接管浏览器与系统流量（无需管理员）", false),
-		mitm: systray.AddMenuItemCheckbox("无 SNI 反代", "本地解密被封域名，出站剥离 SNI（需先安装根证书）", false),
+		sys:     systray.AddMenuItemCheckbox("系统代理模式", "接管浏览器与系统流量（无需管理员）", false),
+		mitm:    systray.AddMenuItemCheckbox("无 SNI 反代", "本地解密被封域名，出站剥离 SNI（需先安装根证书）", false),
 	}
 	for _, p := range []struct {
 		label string
@@ -125,32 +101,31 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() erro
 		})
 	}
 	systray.AddSeparator()
-
-	// —— 加速服务组 ——
 	m.steam = systray.AddMenuItemCheckbox("加速 Steam", "steamcommunity.com、store.steampowered.com 等", false)
 	m.github = systray.AddMenuItemCheckbox("加速 GitHub", "github.com、raw.githubusercontent.com 等", false)
 	systray.AddSeparator()
-
-	// —— 开机自启 ——
 	m.auto = systray.AddMenuItemCheckbox("开机自启", "登录时以当前用户身份自动启动（无需管理员）", false)
 	systray.AddSeparator()
-
-	// —— 其它 ——
 	if onWindow != nil {
-		m.window = systray.AddMenuItem("显示/隐藏窗口", "显示或隐藏通途界面（点窗口的 × 只隐藏窗口，不会退出程序）")
-		// 左键点托盘图标只负责「把界面调出来」：窗口已经打开时也带到前台，
-		// 而不是又把它藏起来。隐藏仍可从菜单项或窗口的 × 完成。
+		label, tip := "显示/隐藏窗口", "显示或隐藏通途界面（点窗口的 × 只隐藏窗口，不会退出程序）"
+		if runtime.GOOS == "darwin" {
+			label, tip = "显示/隐藏面板", "显示或隐藏菜单栏玻璃面板（点面板外面只会收起，不会退出程序）"
+		}
+		m.window = systray.AddMenuItem(label, tip)
 		show := onWindow
 		if onShow != nil {
 			show = onShow
 		}
 		if show != nil {
-			systray.SetOnTapped(func() {
+			tap := func() {
 				if err := show(); err != nil {
-					// 用 goroutine 弹框，避免模态框卡住托盘的消息循环
 					go notifyError("通途", "显示界面失败：\n"+err.Error())
 				}
-			})
+			}
+			systray.SetOnTapped(tap)
+			if runtime.GOOS == "darwin" {
+				systray.SetOnSecondaryTapped(tap)
+			}
 		}
 	}
 	m.openCfg = systray.AddMenuItem("打开配置文件", "用记事本打开 config.yaml")
@@ -159,7 +134,6 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() erro
 	m.checkUpd = systray.AddMenuItem("检查更新", "联网查询 GitHub 最新发布版本（只检查，不自动下载）")
 	systray.AddSeparator()
 	m.quit = systray.AddMenuItem("退出", "停止加速并还原系统代理")
-
 	setCheck := func(item *systray.MenuItem, on bool) {
 		if on {
 			item.Check()
@@ -167,10 +141,6 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() erro
 			item.Uncheck()
 		}
 	}
-
-	// syncState 同步「运行状态」相关勾选。轮询是为了反映控制 API 的变更，
-	// 以及启动时接管失败的实际情况（例如接管系统代理失败）。
-	// 顺带刷新托盘悬停提示：不打开窗口也能看到状态与流量。
 	pauseTitle := "" // 记住当前标题，只在真正变化时才 SetTitle（避免每 3 秒重建一次菜单）
 	syncState := func() {
 		st := a.Status()
@@ -188,20 +158,15 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() erro
 		}
 		systray.SetTooltip(tooltipText(st))
 	}
-
-	// refreshAuto 同步「开机自启」勾选。只在启动时与用户切换后刷新，不放进轮询。
 	refreshAuto := func() {
-		info, _ := autostart.Query()
-		setCheck(m.auto, info.RunCmd != "")
+		setCheck(m.auto, AutostartOn())
 	}
-
-	// fail 在独立 goroutine 里弹提示框，避免模态框阻塞菜单事件循环。
+	syncAll := func() {
+		syncState()
+		refreshAuto()
+	}
 	fail := func(msg string) { go notifyError("通途", msg) }
-
-	syncState()
-	refreshAuto()
-
-	// syncReq 让定时器请求刷新，而不直接碰菜单项。
+	syncAll()
 	syncReq := make(chan struct{}, 1)
 	requestSync := func() {
 		select {
@@ -209,14 +174,8 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() erro
 		default:
 		}
 	}
-
-	// pauseReq 把「暂停定时」子菜单的点击转交给 clickLoop（唯一操作菜单的 goroutine）。
 	pauseReq := make(chan time.Duration, len(m.timed))
-	go clickLoop(a, m, done, onQuit, onWindow, onCheckUpdate, syncReq, syncState, refreshAuto, fail, pauseReq)
-
-	// 「暂停定时」子菜单的每一项都只做一件事：把时长投递给 clickLoop。
-	// 子菜单项的点击通道各是一个 channel，没法直接放进同一个 select，
-	// 因此这里为每项起一个转发 goroutine（进程退出时随 done 一起结束）。
+	go clickLoop(a, m, done, onQuit, onWindow, onCheckUpdate, syncReq, syncAll, refreshAuto, fail, pauseReq)
 	for _, p := range m.timed {
 		p := p
 		go func() {
@@ -233,8 +192,6 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() erro
 			}
 		}()
 	}
-
-	// 周期同步勾选状态（反映控制 API 的变更与启动失败的实际情况）
 	go func() {
 		t := time.NewTicker(3 * time.Second)
 		defer t.Stop()
@@ -249,11 +206,9 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() erro
 	}()
 }
 
-// clickLoop 是唯一读写菜单项的 goroutine。
 func clickLoop(a *app.App, m *menu, done chan struct{}, onQuit func(), onWindow func() error,
 	onCheckUpdate func(), syncReq chan struct{}, syncState, refreshAuto func(), fail func(string),
 	pauseReq <-chan time.Duration) {
-	// 没有「显示/隐藏窗口」菜单项时 windowCh 为 nil，对应分支永不触发。
 	var windowCh chan struct{}
 	if m.window != nil {
 		windowCh = m.window.ClickedCh
@@ -262,10 +217,8 @@ func clickLoop(a *app.App, m *menu, done chan struct{}, onQuit func(), onWindow 
 		select {
 		case <-done:
 			return
-
 		case <-syncReq:
 			syncState()
-
 		case <-m.pause.ClickedCh:
 			if a.Paused() {
 				if err := a.Resume(); err != nil {
@@ -275,27 +228,21 @@ func clickLoop(a *app.App, m *menu, done chan struct{}, onQuit func(), onWindow 
 				fail("暂停加速失败：\n" + err.Error())
 			}
 			syncState()
-
 		case d := <-pauseReq:
-			// 定时暂停：已经暂停时再选一次时长只改到期时间，不会重复还原系统设置。
 			if err := a.PauseFor(d); err != nil {
 				fail("暂停加速失败：\n" + err.Error())
 			}
 			syncState()
-
 		case <-m.sys.ClickedCh:
 			st := a.Status()
 			if err := a.SetMode(!st.SystemProxy); err != nil {
 				fail("切换系统代理模式失败：\n" + err.Error())
 			}
 			syncState()
-
 		case <-m.mitm.ClickedCh:
 			st := a.Status()
 			if !st.MITM {
-				// 开启前先确认根证书：没有证书的反代只会失败，
-				// 而「去终端执行 tongtu cert install」正是 0.2.0 要去掉的门槛。
-				ok, err := ensureCertForMITM(a.DataDir())
+				ok, err := EnsureCert(a.DataDir())
 				if err != nil {
 					fail("安装根证书失败：\n" + err.Error())
 					syncState()
@@ -310,34 +257,25 @@ func clickLoop(a *app.App, m *menu, done chan struct{}, onQuit func(), onWindow 
 				fail("切换无 SNI 反代失败：\n" + err.Error())
 			}
 			syncState()
-
 		case <-m.steam.ClickedCh:
-			if err := toggleService(a, "steam"); err != nil {
+			if err := SetService(a, "steam", !contains(a.Status().Services, "steam")); err != nil {
 				fail("切换加速服务失败：\n" + err.Error())
 			}
 			syncState()
-
 		case <-m.github.ClickedCh:
-			if err := toggleService(a, "github"); err != nil {
+			if err := SetService(a, "github", !contains(a.Status().Services, "github")); err != nil {
 				fail("切换加速服务失败：\n" + err.Error())
 			}
 			syncState()
-
 		case <-m.auto.ClickedCh:
-			if m.auto.Checked() {
-				if err := autostart.DisableRun(); err != nil {
-					fail("关闭开机自启失败：\n" + err.Error())
-				}
-			} else if err := enableAutostart(); err != nil {
-				fail("开启开机自启失败：\n" + err.Error())
+			if err := SetAutostart(!m.auto.Checked()); err != nil {
+				fail("切换开机自启失败：\n" + err.Error())
 			}
 			refreshAuto()
-
 		case <-windowCh:
 			if err := onWindow(); err != nil {
 				fail("显示/隐藏窗口失败：\n" + err.Error())
 			}
-
 		case <-m.copyAddr.ClickedCh:
 			st := a.Status()
 			if !st.Running || st.Listen == "" {
@@ -347,24 +285,18 @@ func clickLoop(a *app.App, m *menu, done chan struct{}, onQuit func(), onWindow 
 			if err := clipboard.Copy("http://" + st.Listen); err != nil {
 				fail("复制代理地址失败：\n" + err.Error())
 			}
-
 		case <-m.openCfg.ClickedCh:
 			if err := openInNotepad(a.ConfigPath()); err != nil {
 				fail("打开配置文件失败：\n" + err.Error() + "\n路径：" + a.ConfigPath())
 			}
-
 		case <-m.openDir.ClickedCh:
 			if err := openPath(a.DataDir()); err != nil {
 				fail("打开配置目录失败：\n" + err.Error() + "\n路径：" + a.DataDir())
 			}
-
 		case <-m.checkUpd.ClickedCh:
-			// 联网查询可能要好几秒，还可能弹模态框：必须离开消息循环，
-			// 否则这期间托盘菜单完全点不动（用户会以为程序卡死了）。
 			if onCheckUpdate != nil {
 				go onCheckUpdate()
 			}
-
 		case <-m.quit.ClickedCh:
 			onQuit()
 			return
@@ -372,26 +304,42 @@ func clickLoop(a *app.App, m *menu, done chan struct{}, onQuit func(), onWindow 
 	}
 }
 
-// toggleService 切换单个加速服务组；不允许把服务全部关掉。
-func toggleService(a *app.App, id string) error {
+// SetService 打开 / 关闭一个加速服务组；至少要保留一个（否则等于全局暂停）。
+// 窗口与托盘菜单共用这一份规则，on 是用户想要的目标状态而不是「切换」。
+func SetService(a *app.App, id string, on bool) error {
 	st := a.Status()
+	if contains(st.Services, id) == on {
+		return nil
+	}
 	var next []string
-	if contains(st.Services, id) {
-		for _, s := range st.Services {
-			if s != id {
-				next = append(next, s)
-			}
+	for _, s := range st.Services {
+		if s != id {
+			next = append(next, s)
 		}
-		if len(next) == 0 {
-			return errLastService
-		}
-	} else {
-		next = append(append([]string(nil), st.Services...), id)
+	}
+	if on {
+		next = append(next, id)
+	}
+	if len(next) == 0 {
+		return errLastService
 	}
 	return a.SetServices(next)
 }
 
-// enableAutostart 写入开机自启（HKCU Run 键，以当前用户身份登录时启动，无需管理员）。
+// AutostartOn 报告登录时是否会自动启动通途。
+func AutostartOn() bool {
+	info, _ := autostart.Query()
+	return info.RunCmd != ""
+}
+
+// SetAutostart 打开 / 关闭登录自启；窗口与托盘共用。
+func SetAutostart(on bool) error {
+	if !on {
+		return autostart.DisableRun()
+	}
+	return enableAutostart()
+}
+
 func enableAutostart() error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -412,10 +360,6 @@ func contains(list []string, want string) bool {
 	return false
 }
 
-// tooltipText 生成托盘悬停提示：不打开窗口就能看到运行状态与流量。
-//
-// 只报「实际状态」（接管成功与否），不写「期望状态」——期望由菜单勾选表达；
-// 期望却没生效时状态条会用橙色写出「部分生效」，两处各司其职。
 func tooltipText(st app.Status) string {
 	state := "已停止"
 	switch {
@@ -425,62 +369,14 @@ func tooltipText(st app.Status) string {
 		state = "运行中"
 	}
 	if st.Paused && st.PauseRemainSec > 0 {
-		// 定时暂停：把「还有多久自动恢复」写清楚，否则用户会以为它自己偷偷开了。
-		state += "（" + pauseRemainText(st.PauseRemainSec) + "后自动恢复）"
+		state += "（" + units.PauseRemain(st.PauseRemainSec) + "后自动恢复）"
 	}
 	if st.Running && st.UptimeSec > 0 {
-		// 托盘提示没有宽度压力，把「跑了多久」放在状态词后面：排查「是不是刚重启过」很有用。
-		state += "（已运行 " + humanUptime(st.UptimeSec) + "）"
+		state += "（已运行 " + units.Uptime(st.UptimeSec) + "）"
 	}
 	return fmt.Sprintf("通途 Tongtu · %s · 系统代理%s · 反代%s · ↓%s ↑%s",
 		state, mark(st.SystemProxy), mark(st.MITM),
-		shortBytes(st.Proxy.BytesIn), shortBytes(st.Proxy.BytesOut))
-}
-
-// pauseRemainText 把剩余秒数写成「12 分钟 / 1 小时 5 分」（与窗口状态条同一套文案）。
-func pauseRemainText(sec int64) string {
-	switch {
-	case sec < 60:
-		return "不到 1 分钟"
-	case sec < 3600:
-		return fmt.Sprintf("%d 分钟", sec/60)
-	case sec < 86400:
-		h, m := sec/3600, (sec%3600)/60
-		if m == 0 {
-			return fmt.Sprintf("%d 小时", h)
-		}
-		return fmt.Sprintf("%d 小时 %d 分", h, m)
-	default:
-		return fmt.Sprintf("%d 天", sec/86400)
-	}
-}
-
-// humanUptime 把运行秒数写成「人话」（与窗口状态条同一套文案，见 cmd/tongtu/window_status.go）。
-//
-// 两处各留一份是有意的：托盘的提示文案要独立可测，且 cmd 与 internal 之间不该为了
-// 一行格式化函数互相依赖。
-func humanUptime(sec int64) string {
-	if sec < 0 {
-		sec = 0
-	}
-	switch {
-	case sec < 60:
-		return fmt.Sprintf("%d 秒", sec)
-	case sec < 3600:
-		return fmt.Sprintf("%d 分钟", sec/60)
-	case sec < 86400:
-		h, m := sec/3600, (sec%3600)/60
-		if m == 0 {
-			return fmt.Sprintf("%d 小时", h)
-		}
-		return fmt.Sprintf("%d 小时 %d 分", h, m)
-	default:
-		d, h := sec/86400, (sec%86400)/3600
-		if h == 0 {
-			return fmt.Sprintf("%d 天", d)
-		}
-		return fmt.Sprintf("%d 天 %d 小时", d, h)
-	}
+		units.ShortBytes(st.Proxy.BytesIn), units.ShortBytes(st.Proxy.BytesOut))
 }
 
 func mark(on bool) string {
@@ -490,20 +386,5 @@ func mark(on bool) string {
 	return "✗"
 }
 
-// shortBytes 是托盘提示专用的紧凑体积写法（↓1.2M ↑340K）。
-// 与状态条里的「1.2 MiB」刻意区分：提示行要短，状态条要严谨。
-// 整数不带小数点（340K 而不是 340.0K），因为托盘提示的宽度是硬约束。
-func shortBytes(n int64) string {
-	const unit = 1024
-	if n < unit {
-		return fmt.Sprintf("%dB", n)
-	}
-	suffix := []string{"K", "M", "G", "T"}
-	div, i := int64(unit), 0
-	for v := n / unit; v >= unit && i < len(suffix)-1; v /= unit {
-		div *= unit
-		i++
-	}
-	num := strings.TrimSuffix(fmt.Sprintf("%.1f", float64(n)/float64(div)), ".0")
-	return num + suffix[i]
-}
+func OpenPath(path string) error      { return openPath(path) }
+func OpenInNotepad(path string) error { return openInNotepad(path) }

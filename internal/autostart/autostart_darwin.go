@@ -100,7 +100,6 @@ func ClearRunOnce() error {
 	if err := removeIfExists(p); err != nil {
 		return err
 	}
-	// plist 删除后立即从当前 launchd domain 卸载，避免本次登录期间仍再次触发。
 	_, _ = runLaunchctl("bootout", launchDomain(), recoverLabel)
 	return nil
 }
@@ -159,7 +158,6 @@ func writePlist(path, label string, args []string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	// 文件可能已被 launchd 加载（例如命令路径更新）；先卸载旧定义，再载入新定义。
 	_, _ = runLaunchctl("bootout", launchDomain(), label)
 	if out, err := runLaunchctl("bootstrap", launchDomain(), path); err != nil {
 		return fmt.Errorf("加载 LaunchAgent %s 失败: %w: %s", label, err, strings.TrimSpace(string(out)))
@@ -175,7 +173,6 @@ func readPlistCmd(path string) (string, error) {
 		}
 		return "", err
 	}
-	// 解析 <array><string>...</string></array> 中的 ProgramArguments
 	dec := xml.NewDecoder(strings.NewReader(string(data)))
 	var args []string
 	inArray := false

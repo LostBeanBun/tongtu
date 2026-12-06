@@ -1,63 +1,53 @@
-// Package app 编排 tongtu 的核心运行时：本地代理服务 + 系统代理接管。
 package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
-
 	"tongtu/internal/config"
 	"tongtu/internal/mitm"
 	"tongtu/internal/proxy"
 	"tongtu/internal/resolver"
 	"tongtu/internal/rules"
+	"tongtu/internal/selfcheck"
 	"tongtu/internal/sysproxy"
 )
 
-// 系统代理的几个操作抽成包级变量，给单测留一个注入点：
-// 「还原失败」「接管失败」平时写不进注册表就复现不出来，而这些错误分支恰恰是
-// 状态一致性的关键（失败时必须继续报告「持有」，否则界面撒谎、原值丢失）。
-// 测试通过替换这几个变量注入失败，不碰测试机的真实注册表；生产路径行为不变。
 var (
 	sysHeld     = sysproxy.Held
 	sysEnable   = sysproxy.Enable
 	sysDisable  = sysproxy.Disable
 	sysRetarget = sysproxy.Retarget
-	// sysLive 读系统代理当前注册表原值，给「接管没生效」归因（见 proxyLossNote）。
-	sysLive = sysproxy.LiveState
+	sysLive     = sysproxy.LiveState
 )
 
 // Status 是状态查询的返回体。
 type Status struct {
-	Running     bool   `json:"running"`
-	Listen      string `json:"listen"`
-	UptimeSec   int64  `json:"uptime_sec"`
-	SystemProxy bool   `json:"system_proxy"` // 系统代理「实际生效中」（仍由本实例持有）
-	// WantSystemProxy 是「期望接管系统代理」的最新意图：启动意图（含 --no-sysproxy
-	// 这类一次性启动标志）与运行时托盘/窗口切换的合成。状态条与待办清单拿它对比
-	// 实际持有状态——拿配置文件当意图会把 --no-sysproxy 永远报成「部分生效」，
-	// 并误报「被其他程序占用」的待办。
-	WantSystemProxy bool   `json:"want_system_proxy"`
-	ProxyNote       string `json:"proxy_note,omitempty"` // 系统代理没生效的原因（如被别的程序接管）
-	MITM            bool   `json:"mitm"`                 // 无 SNI 反代是否启用
-	MITMNote        string `json:"mitm_note,omitempty"`  // 反代未启用的原因（启用时为空）
-	Paused          bool   `json:"paused"`               // 是否处于「一键暂停」（进程仍在，对外影响已撤回）
-	// PauseUntil 是定时暂停的到期时间（Unix 秒；0 = 未定时，只能手动恢复）。
-	// PauseRemainSec 是距自动恢复的秒数（未定时或已过期时为 0）。
-	// 两个字段都只在 Paused 为真时有意义：界面据此显示「还剩几分钟」。
-	PauseUntil     int64             `json:"pause_until,omitempty"`
-	PauseRemainSec int64             `json:"pause_remain_sec,omitempty"`
-	Services       []string          `json:"services"`
-	Proxy          proxy.Snapshot    `json:"proxy"`
-	DNS            []resolver.Health `json:"dns"`
-	Health         Health            `json:"health"`
+	Running         bool              `json:"running"`
+	Listen          string            `json:"listen"`
+	UptimeSec       int64             `json:"uptime_sec"`
+	SystemProxy     bool              `json:"system_proxy"` // 系统代理「实际生效中」（仍由本实例持有）
+	WantSystemProxy bool              `json:"want_system_proxy"`
+	ProxyNote       string            `json:"proxy_note,omitempty"` // 系统代理没生效的原因（如被别的程序接管）
+	MITM            bool              `json:"mitm"`                 // 无 SNI 反代是否启用
+	MITMNote        string            `json:"mitm_note,omitempty"`  // 反代未启用的原因（启用时为空）
+	Paused          bool              `json:"paused"`               // 是否处于「一键暂停」（进程仍在，对外影响已撤回）
+	PauseUntil      int64             `json:"pause_until,omitempty"`
+	PauseRemainSec  int64             `json:"pause_remain_sec,omitempty"`
+	Services        []string          `json:"services"`
+	Proxy           proxy.Snapshot    `json:"proxy"`
+	DNS             []resolver.Health `json:"dns"`
+	Health          Health            `json:"health"`
 }
 
 // Options 由调用方注入 App 所需依赖。
@@ -74,41 +64,29 @@ type Options struct {
 
 // App 持有全部运行时组件及其生命周期。
 type App struct {
-	cfg     *config.Config
-	cfgPath string
-	log     *slog.Logger
-	res     *resolver.Resolver
-	px      *proxy.Proxy
-	rs      *rules.Set
-	svcIDs  []string
-
-	mitmCa   *mitm.CA
-	mitmNote string // 反代未启用的原因（启用成功时清空）
-
-	warm bool // 启动后是否预热反代/白名单域名
-
-	// paused 记录被「一键暂停」撤掉的项（nil = 当前没有暂停）。
-	// 与 Shutdown 的区别：暂停只撤掉对外影响，进程与本地监听继续运行，随时可以恢复。
-	paused *pauseState
-	// pauseUntil 是定时暂停的到期时间（零值 = 未定时）；pauseGen 是定时器代号：
-	// 每次暂停 / 恢复都抬一，挂着的旧定时器醒来发现代号对不上就直接退出，
-	// 这样「暂停 30 分钟」之后又手动恢复、再暂停 10 分钟，不会被前一个定时器误恢复。
-	pauseUntil time.Time
-	pauseGen   int64
-
-	mu           sync.Mutex
-	ln           net.Listener
-	srv          *http.Server
-	sysSaved     *sysproxy.Values
-	sysOn        bool
-	wantSysProxy bool
-	startedAt    time.Time
-	stopped      bool
-	cancel       context.CancelFunc
-	loopCtx      context.Context
-
-	// 健康自愈与网络恢复（见 health.go）。health 受 mu 保护；
-	// recoverMu 串行化恢复动作，netFingerprint 受 netMu 保护。
+	cfg            *config.Config
+	cfgPath        string
+	log            *slog.Logger
+	res            *resolver.Resolver
+	px             *proxy.Proxy
+	rs             *rules.Set
+	svcIDs         []string
+	mitmCa         *mitm.CA
+	mitmNote       string // 反代未启用的原因（启用成功时清空）
+	warm           bool   // 启动后是否预热反代/白名单域名
+	paused         *pauseState
+	pauseUntil     time.Time
+	pauseGen       int64
+	mu             sync.Mutex
+	ln             net.Listener
+	srv            *http.Server
+	sysSaved       *sysproxy.Values
+	sysOn          bool
+	wantSysProxy   bool
+	startedAt      time.Time
+	stopped        bool
+	cancel         context.CancelFunc
+	loopCtx        context.Context
 	health         Health
 	recoverMu      sync.Mutex
 	lastRecover    time.Time
@@ -131,61 +109,41 @@ func New(opts Options) *App {
 		RemoteHosts: opts.Config.DNS.RemoteHosts,
 		StaticHosts: opts.Config.DNS.StaticHosts,
 	}, log)
-	// 自定义站点（config.custom）与内置服务组合并成同一个白名单：
-	// 后续的代理分流、预热名单、反代名单都只看这一个 Set。
 	if opts.Rules != nil {
 		opts.Rules.AddPatterns(opts.Config.ProxyPatterns())
 	}
 	px := proxy.New(opts.Rules, res, log)
 	px.SetLookupAll(res.LookupAll)                 // 隧道路径也用多端点并查候选
 	px.SetLookupAllUncached(res.LookupAllUncached) // 无 SNI 优选用新鲜候选
-
-	a := &App{
-		cfg:          opts.Config,
-		cfgPath:      opts.ConfigPath,
-		log:          log,
-		res:          res,
-		px:           px,
-		rs:           opts.Rules,
-		svcIDs:       append([]string(nil), opts.Config.Services...),
-		wantSysProxy: opts.SysProxy,
-		mitmNote:     opts.MITMNote,
-		warm:         opts.Warmup,
-		health:       Health{State: HealthStopped},
-	}
-	// 无 SNI 反代：SNI 封锁域名本地解密、出站剥离 SNI（候选 IP 来自干净 DoH）
+	a := &App{cfg: opts.Config, cfgPath: opts.ConfigPath, log: log, res: res, px: px, rs: opts.Rules, svcIDs: append([]string(nil), opts.Config.Services...), wantSysProxy: opts.SysProxy, mitmNote: opts.MITMNote, warm: opts.Warmup, health: Health{State: HealthStopped}}
 	if opts.MITMCA != nil {
 		a.configureMITM(opts.MITMCA)
 	}
 	return a
 }
 
-// configureMITM 装配无 SNI 反代（初始化阶段或持有 a.mu 时调用）。
-//
-// 「哪些域名要反代」只看配置里的 mitm.domains（含内置默认值，见 config.Default）：
-// 反代是有代价的——本地解密 + 出站剥离 SNI——只该用在实测被 SNI 封锁的域名上。
-// 尤其不能图省事写 *.steampowered.com：login.steampowered.com 这类站点必须带 SNI，
-// 剥离后握手直接失败（实测 tls: internal error），会把本来正常的页面一起弄坏。
-func (a *App) configureMITM(ca *mitm.CA) {
-	a.px.EnableMITM(ca, func(host string) bool {
-		return rules.MatchPatterns(host, a.cfg.MITMPatterns())
-	})
-	a.mitmCa = ca
-	a.mitmNote = "" // 已启用，「未启用原因」不再适用
+func (a *App) runningLocked() bool { return a.ln != nil && !a.stopped }
+func (a *App) checkRunningLocked() error {
+	if !a.runningLocked() {
+		return fmt.Errorf("服务未启动")
+	}
+	return nil
 }
 
-// warmHosts 返回启动预热的候选主机名：预热白名单 + 非通配的反代域名。
-// 通配模式（如 *.steamcommunity.com）无法枚举，靠白名单里的具体主机覆盖。
+func (a *App) configureMITM(ca *mitm.CA) {
+	a.px.EnableMITM(ca, func(host string) bool { return rules.MatchPatterns(host, a.cfg.MITMPatterns()) })
+	a.mitmCa, a.mitmNote = ca, ""
+}
+
 func (a *App) warmHosts() []string {
 	seen := make(map[string]bool)
 	var out []string
 	add := func(h string) {
 		h = strings.ToLower(strings.TrimSpace(h))
-		if h == "" || seen[h] {
-			return
+		if h != "" && !seen[h] {
+			seen[h] = true
+			out = append(out, h)
 		}
-		seen[h] = true
-		out = append(out, h)
 	}
 	if a.rs != nil {
 		for _, h := range a.rs.Hosts() {
@@ -209,11 +167,8 @@ func (a *App) Start() error {
 	if a.ln != nil {
 		return fmt.Errorf("服务已在运行")
 	}
-
 	ln, err := net.Listen("tcp", a.cfg.Listen)
 	if err != nil {
-		// 端口被占用不该让整个服务起不来：换一个空闲回环端口继续。
-		// 系统代理指向的是实际监听地址（见 proxyAddr），因此对用户是透明的。
 		fallback, ferr := net.Listen("tcp", freeLoopbackAddr(a.cfg.Listen))
 		if ferr != nil {
 			return fmt.Errorf("监听 %s 失败: %w", a.cfg.Listen, err)
@@ -233,13 +188,9 @@ func (a *App) Start() error {
 		}
 	}()
 	a.startedAt = time.Now()
-
-	// 接管系统代理（失败不致命，代理本身仍可用）
 	if a.wantSysProxy {
 		if saved, err := sysEnable(a.proxyAddr()); err != nil {
 			if errors.Is(err, sysproxy.ErrHeldByPeer) {
-				// 多实例下的预期分支：对方持有得好好的，本轮只是不接管
-				//（代理本身照常工作，界面会如实显示系统代理未接管）。
 				a.log.Warn("系统代理正被另一个通途实例持有，本次不接管", "err", err)
 			} else {
 				a.log.Error("接管系统代理失败", "err", err)
@@ -249,15 +200,9 @@ func (a *App) Start() error {
 			a.sysOn = true
 		}
 	}
-
-	// 后台预热：把反代域名的「候选竞速」成本从第一次真实访问提前到启动时。
-	// 预热写入的优选/解析缓存与真实请求共用，因此第一个请求能直接走快路径。
-	// ctx 随 Shutdown 取消，退出时预热自动中止。
 	if a.warm {
 		go a.px.Warm(ctx, a.warmHosts(), 4)
 	}
-
-	// 健康检查与网络指纹轮询：假活自愈、睡眠/换网恢复都从这里开始。
 	a.health = Health{State: HealthOK, CheckedAt: time.Now()}
 	go a.healthLoop(ctx)
 	return nil
@@ -274,18 +219,15 @@ func (a *App) Shutdown(ctx context.Context) error {
 	cancel := a.cancel
 	srv := a.srv
 	sysOn, saved := a.sysOn, a.sysSaved
-	// 本轮接管地址：退出还原时的持有校验凭据（多实例下不能拿状态文件当凭据）
 	addr := a.proxyAddr()
 	a.sysOn, a.sysSaved = false, nil
 	a.health.State = HealthStopped
 	a.health.Reason = ""
 	a.health.CheckedAt = time.Now()
-	// 退出是终态：把挂着的「定时暂停」一并作废，别让它在进程退出后还试图恢复。
 	a.pauseGen++
 	a.pauseUntil = time.Time{}
 	a.paused = nil
 	a.mu.Unlock()
-
 	if cancel != nil {
 		cancel()
 	}
@@ -309,66 +251,39 @@ func (a *App) Shutdown(ctx context.Context) error {
 }
 
 // SetMode 运行时切换系统代理开关（供托盘菜单与控制 API 使用）。
-//
-// 系统代理一栏比较的是「实际是否仍由本实例持有」而不是内部标志：被别的程序接管后，
-// 界面显示为关闭、点一下就能重新夺回（重新快照当前值作为新的原值），不会出现
-// 「显示已开、点了却什么都不发生」。
 func (a *App) SetMode(sys bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.ln == nil {
 		return fmt.Errorf("服务未启动")
 	}
-	// 记录用户意图：状态条与待办清单拿它对比实际持有状态（拿配置文件当意图会把
-	// --no-sysproxy 这类一次性启动标志误报成「部分生效」）。即使本次操作因权限等
-	// 原因未生效，意图也已表达——界面据此如实报降级，而不是假装没这回事。
 	a.wantSysProxy = sys
 	var errs []error
-
 	held := a.sysProxyHeld()
-	sysChanged := sys != held
-
-	switch {
-	case sys && !held:
-		saved, err := sysEnable(a.proxyAddr())
-		if err != nil {
+	if sys && !held {
+		if saved, err := sysEnable(a.proxyAddr()); err != nil {
 			errs = append(errs, err)
 		} else {
-			a.sysSaved = saved
-			a.sysOn = true
+			a.sysSaved, a.sysOn = saved, true
 		}
-	case !sys && held:
-		// 我们确实还持有，用户要关：Disable 负责还原到接管前的值。
-		out, err := sysDisable(a.sysSaved, a.proxyAddr())
-		switch {
-		case err != nil:
-			// 还原失败：注册表此刻仍指向我们，状态必须原样保留——
-			// 报成「已关」会让所有界面显示假状态；清掉 sysSaved 更是把原值
-			// 永久弄丢（下一次 Enable 会把我们自己的地址存成"原值"，从此
-			// 还原链被毒化）。错误照常返回，用户看得到失败原因。
+	} else if !sys && held {
+		if out, err := sysDisable(a.sysSaved, a.proxyAddr()); err != nil {
 			errs = append(errs, err)
-		default:
+		} else {
 			if out == sysproxy.NotHeld {
 				a.log.Warn("系统代理刚刚被其他程序接管，未还原（避免覆盖对方的设置）")
 			}
-			a.sysOn = false
-			a.sysSaved = nil
+			a.sysOn, a.sysSaved = false, nil
 		}
 	}
-
-	// 把本次真正改变的开关写回配置，使托盘的操作在下次启动时仍然有效。
-	// 记录的是用户的**意图**：即使本次因权限等原因未生效，下次启动仍会按配置尝试接管。
-	// 只写变动的项，避免一次性启动标志（如 --no-sysproxy）被误固化进配置。
-	if sysChanged {
+	if sys != held {
 		a.cfg.SystemProxy = sys
 		a.saveConfigLocked()
 	}
-	// 手动打开某一项后，它就不再属于「被暂停」的项了（暂停按钮上的数字/状态要跟着变）。
 	a.unpauseLocked(sys, false)
 	return errors.Join(errs...)
 }
 
-// unpauseLocked 把用户手动打开（或已恢复）的项从「暂停」记录里去掉（需持有 a.mu）。
 func (a *App) unpauseLocked(sys, mitm bool) {
 	if a.paused == nil {
 		return
@@ -380,11 +295,8 @@ func (a *App) unpauseLocked(sys, mitm bool) {
 		a.paused.mitm = false
 	}
 	if !a.paused.active() {
-		a.paused = nil
-		// 暂停项被用户逐个手动打开到「没有暂停项」时，定时器也该一起作废：
-		// 否则它到点会再「恢复」一次，把用户随后手动关掉的开关重新打开。
+		a.paused, a.pauseUntil = nil, time.Time{}
 		a.pauseGen++
-		a.pauseUntil = time.Time{}
 	}
 }
 
@@ -442,10 +354,6 @@ func (a *App) SetServices(ids []string) error {
 	return nil
 }
 
-// applyRulesLocked 应用一份新的匹配集合与相应的配置（需持有 a.mu）。
-//
-// 代理分流与反代名单必须同时更新：只改其中一个会留下
-// 「白名单里有、反代名单里没有」这种半生效状态，排查起来非常费劲。
 func (a *App) applyRulesLocked(rs *rules.Set, svcIDs []string, custom config.CustomConfig, mitmDomains []string) {
 	a.rs = rs
 	a.svcIDs = append([]string(nil), svcIDs...)
@@ -456,17 +364,12 @@ func (a *App) applyRulesLocked(rs *rules.Set, svcIDs []string, custom config.Cus
 	}
 	a.cfg.MITM.Domains = append([]string(nil), mitmDomains...)
 	a.px.SetRules(rs)
-
-	// 反代名单可能变了：重新装配 match（EnableMITM 支持整体替换，见 proxy.EnableMITM）。
 	if a.mitmCa != nil {
 		a.configureMITM(a.mitmCa)
 	}
 }
 
 // ReloadRules 重新应用配置文件里的「服务组 / 自定义站点 / 反代域名」，返回是否真的发生了变化。
-//
-// 只处理这几个字段：改端口、DNS 端点、日志级别都需要重建组件或重启进程，假装热更新只会
-// 让人以为生效了。界面上的「配置已重新加载」按 changed 决定要不要提示。
 func (a *App) ReloadRules(next *config.Config) (bool, error) {
 	if next == nil {
 		return false, fmt.Errorf("配置为空")
@@ -476,26 +379,18 @@ func (a *App) ReloadRules(next *config.Config) (bool, error) {
 		return false, err
 	}
 	rs.AddPatterns(next.ProxyPatterns())
-
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.ln == nil || a.stopped {
-		return false, fmt.Errorf("服务未启动")
+	if err := a.checkRunningLocked(); err != nil {
+		return false, err
 	}
-	if equalStrings(a.svcIDs, next.Services) &&
-		equalStrings(a.cfg.ProxyPatterns(), next.ProxyPatterns()) &&
-		equalStrings(a.cfg.MITMPatterns(), next.MITMPatterns()) {
+	if equalStrings(a.svcIDs, next.Services) && equalStrings(a.cfg.ProxyPatterns(), next.ProxyPatterns()) && equalStrings(a.cfg.MITMPatterns(), next.MITMPatterns()) {
 		return false, nil
 	}
 	a.applyRulesLocked(rs, next.Services, next.Custom, next.MITM.Domains)
-	// 刻意不写回配置文件：文件本身就是用户刚保存的那份，再写一遍会丢注释、也会把
-	// 我们没热更新的字段（端口 / 日志级别）用旧值覆盖回去。
-	// 也不在这里打日志：调用方（watchConfigFile）会用「配置已热生效」把变化说清楚，
-	// 一件事只留一条日志。
 	return true, nil
 }
 
-// PauseState 记载「一键暂停」撤掉了哪几项。
 type pauseState struct {
 	sys  bool
 	mitm bool
@@ -504,56 +399,35 @@ type pauseState struct {
 func (p *pauseState) active() bool { return p != nil && (p.sys || p.mitm) }
 
 // StopAll 一键暂停：还原系统代理、关掉无 SNI 反代，但进程与本地监听继续运行。
-//
-// 与 Shutdown 的区别：Shutdown 是终态（退出，不再恢复）；StopAll 只撤掉「对外的影响」，
-// 配置里的意图不动，随时可以用 Resume 原样回来。这两件事混在一起做，用户就分不清
-// 「我想暂时关掉」和「我要退出」了。
 func (a *App) StopAll() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.stopAllLocked()
 }
 
-// stopAllLocked 是 StopAll 的实现（需持有 a.mu）。
-//
-// 任何一次暂停都先作废旧定时器：暂停不指定时长时，用户要的是「一直停到我点恢复」，
-// 不能让上一轮遗留的 30 分钟定时器在半路把它打开。
 func (a *App) stopAllLocked() error {
-	if a.ln == nil || a.stopped {
-		return fmt.Errorf("服务未启动")
+	if err := a.checkRunningLocked(); err != nil {
+		return err
 	}
 	if a.paused.active() {
-		// 已经处于暂停中：幂等返回，绝不重算——暂停后 sysOn 已被清掉，从
-		// 「当前状态」重算会得出「没有暂停项」，把暂停记录整个抹掉（状态词
-		// 从「已暂停」跳回「运行中」）。重复 StopAll / PauseFor(0) 都走这里。
 		return nil
 	}
 	a.pauseGen++
 	a.pauseUntil = time.Time{}
-	p := &pauseState{
-		sys:  a.sysOn && a.sysProxyHeld(),
-		mitm: a.mitmCa != nil,
-	}
+	p := &pauseState{sys: a.sysOn && a.sysProxyHeld(), mitm: a.mitmCa != nil}
 	if !p.active() {
 		a.paused = nil
 		return nil
 	}
 	var errs []error
-	// 顺序与 Shutdown 一致：先撤反代，最后还原系统代理。
 	if p.mitm {
-		if err := a.disableMITMLocked(); err != nil {
-			errs = append(errs, err)
-		}
+		_ = a.disableMITMLocked()
 	}
 	if p.sys && a.sysOn {
-		out, err := sysDisable(a.sysSaved, a.proxyAddr())
-		switch {
-		case err != nil:
-			// 还原失败：现实仍是「持有」，sysOn / sysSaved 保留（同 SetMode）；
-			// 这一项也没暂停成，从暂停记录里去掉，别让 Resume 之后误判。
+		if out, err := sysDisable(a.sysSaved, a.proxyAddr()); err != nil {
 			errs = append(errs, err)
 			p.sys = false
-		default:
+		} else {
 			if out == sysproxy.NotHeld {
 				a.log.Warn("系统代理已被其他程序接管，暂停时未还原（避免覆盖对方的设置）")
 			}
@@ -569,29 +443,14 @@ func (a *App) stopAllLocked() error {
 	return nil
 }
 
-// Paused 报告当前是否处于「一键暂停」状态。
-func (a *App) Paused() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.paused.active()
-}
+func (a *App) Paused() bool  { a.mu.Lock(); defer a.mu.Unlock(); return a.paused.active() }
+func (a *App) Resume() error { a.mu.Lock(); defer a.mu.Unlock(); return a.resumeLocked("手动恢复") }
 
-// Resume 恢复「一键暂停」撤掉的那些项。
-func (a *App) Resume() error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.resumeLocked("手动恢复")
-}
-
-// resumeLocked 是 Resume 的实现（需持有 a.mu）。
-//
-// 先作废旧定时器再干活：手动恢复之后，那个「30 分钟后自动恢复」不该再醒来一次
-// （它醒来时代号已经对不上，见 autoResume）。trigger 只用于日志，说明这次恢复是谁触发的。
 func (a *App) resumeLocked(trigger string) error {
 	a.pauseGen++
 	a.pauseUntil = time.Time{}
-	if a.ln == nil || a.stopped {
-		return fmt.Errorf("服务未启动")
+	if err := a.checkRunningLocked(); err != nil {
+		return err
 	}
 	p := a.paused
 	if !p.active() {
@@ -599,7 +458,6 @@ func (a *App) resumeLocked(trigger string) error {
 		return nil
 	}
 	var errs []error
-	// 恢复顺序与暂停相反：先装反代，最后系统代理。
 	if p.mitm && a.mitmCa == nil {
 		ca, err := mitm.LoadOrCreate(config.Dir())
 		if err != nil {
@@ -622,12 +480,7 @@ func (a *App) resumeLocked(trigger string) error {
 	return errors.Join(errs...)
 }
 
-// disableMITMLocked 关闭无 SNI 反代（需持有 a.mu，不碰配置与日志）。
-func (a *App) disableMITMLocked() error {
-	a.px.DisableMITM()
-	a.mitmCa = nil
-	return nil
-}
+func (a *App) disableMITMLocked() error { a.px.DisableMITM(); a.mitmCa = nil; return nil }
 
 // ConfigPath 返回生效的配置文件路径。
 func (a *App) ConfigPath() string {
@@ -640,13 +493,6 @@ func (a *App) ConfigPath() string {
 // DataDir 返回配置与证书等数据的目录。
 func (a *App) DataDir() string { return config.Dir() }
 
-// saveConfigLocked 把当前配置持久化到配置文件（需持有 a.mu），失败仅记录日志。
-//
-// 写盘内容 = 磁盘文件为底 + 只覆盖「运行时权威」的五个字段（SystemProxy / MITM /
-// Services / Custom——托盘、窗口与热重载会改写它们）。其余字段（端口、DNS 端点、
-// 日志级别……）在运行期间只有「用户改配置文件」这一条更新路径，内存里仍是启动时的
-// 快照：整份回写会把用户运行期间的改动悄悄回滚（「改了配置怎么又变回去了」）。
-// 文件不存在或读不出来时退回整份写入（与旧行为一致，保证开关至少能落盘）。
 func (a *App) saveConfigLocked() {
 	if a.cfg == nil {
 		return
@@ -657,17 +503,12 @@ func (a *App) saveConfigLocked() {
 	}
 }
 
-// mergedConfigLocked 返回写盘用的配置（需持有 a.mu，口径见 saveConfigLocked）。
 func (a *App) mergedConfigLocked(path string) *config.Config {
 	if _, err := os.Stat(path); err != nil {
-		// 文件还不存在：内存快照就是全部真相。不走 config.Load——它对不存在的文件
-		// 会先写一份默认配置（多余的副作用），且默认值 ≠ 本实例实际在用的配置。
 		return a.cfg
 	}
 	disk, err := config.Load(path)
 	if err != nil {
-		// 磁盘上的文件读不出来（正被编辑器改写、损坏、版本比程序新……）：
-		// 退回整份写入，至少让本次开关操作落盘，别静默丢掉用户的托盘操作。
 		a.log.Warn("磁盘配置读不出来，按内存配置整体写回", "path", path, "err", err)
 		return a.cfg
 	}
@@ -683,8 +524,6 @@ func (a *App) mergedConfigLocked(path string) *config.Config {
 	return &merged
 }
 
-// sysProxyHeld 报告系统代理是否仍由本实例持有（注册表里还是我们写入的地址）。
-// 读注册表失败时不妄下结论——按「仍持有」处理，避免把正常状态误报成「被其他程序接管」。
 func (a *App) sysProxyHeld() bool {
 	if !a.sysOn {
 		return false
@@ -697,12 +536,6 @@ func (a *App) sysProxyHeld() bool {
 	return held
 }
 
-// proxyLossNote 给「本轮接管过、但现在不持有」的系统代理归因（纯函数，便于单测）：
-//
-//   - 读不出注册表：老实说「状态读取失败」，不猜；
-//   - 代理还开着、地址却不是我们：被别的程序接管（Clash 之类顶掉了）；
-//   - 代理本身是关的：已被关闭——谁关的说不准（用户在系统设置里关、别的程序关），
-//     一律说「被其他程序接管」是把脏水泼错地方。
 func proxyLossNote(v *sysproxy.Values, err error) string {
 	switch {
 	case err != nil:
@@ -714,8 +547,6 @@ func proxyLossNote(v *sysproxy.Values, err error) string {
 	}
 }
 
-// freeLoopbackAddr 把 "host:port" 变成 "host:0"（保留配置里的回环主机），
-// 供「端口被占用时改用空闲端口」使用。
 func freeLoopbackAddr(addr string) string {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil || host == "" {
@@ -737,45 +568,27 @@ func (a *App) SaveConfig() error {
 func (a *App) Status() Status {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	st := Status{
-		Running:         a.ln != nil && !a.stopped,
-		SystemProxy:     a.sysOn && a.sysProxyHeld(),
-		WantSystemProxy: a.wantSysProxy,
-		MITM:            a.mitmCa != nil,
-		MITMNote:        a.mitmNote,
-		Services:        append([]string(nil), a.svcIDs...),
-		Paused:          a.paused.active(),
-		DNS:             a.res.Health(),
-		Health:          a.health,
-	}
+	st := Status{Running: a.runningLocked(), SystemProxy: a.sysOn && a.sysProxyHeld(), WantSystemProxy: a.wantSysProxy, MITM: a.mitmCa != nil, MITMNote: a.mitmNote, Services: append([]string(nil), a.svcIDs...), Paused: a.paused.active(), DNS: a.res.Health(), Health: a.health, Proxy: a.px.Snapshot()}
 	if a.sysOn && !st.SystemProxy {
-		// 我们确实接管过，但注册表里已经不是我们了。读一下当前值说清是「被别的
-		// 程序顶掉」还是「被关掉」，读不出来就老实说读不出来——一律栽给「别的
-		// 程序」会把用户自己关掉的也说成被接管（见 proxyLossNote）。
 		st.ProxyNote = proxyLossNote(sysLive())
 	}
 	if st.Paused {
-		st.Health.State = HealthPaused
-		st.Health.Reason = ""
+		st.Health.State, st.Health.Reason = HealthPaused, ""
 		if !a.pauseUntil.IsZero() {
 			st.PauseUntil = a.pauseUntil.Unix()
-			// 向下取整并夹到 0：界面显示「还剩 1 分钟」时不该因为少 200ms 而变成 0。
 			if remain := int64(time.Until(a.pauseUntil).Seconds()); remain > 0 {
 				st.PauseRemainSec = remain
 			}
 		}
 	}
 	if !st.Running {
-		st.Health.State = HealthStopped
-		st.Health.Reason = ""
+		st.Health.State, st.Health.Reason = HealthStopped, ""
+	} else {
+		st.UptimeSec = int64(time.Since(a.startedAt).Seconds())
 	}
 	if a.ln != nil {
 		st.Listen = a.ln.Addr().String()
 	}
-	if st.Running {
-		st.UptimeSec = int64(time.Since(a.startedAt).Seconds())
-	}
-	st.Proxy = a.px.Snapshot()
 	return st
 }
 
@@ -794,10 +607,6 @@ func (a *App) proxyAddr() string {
 }
 
 // RecoverStale 清理上一次异常退出（崩溃/强杀）遗留的系统代理状态。
-//
-// 前提是这些状态**确实没人管了**：状态文件里记的代理地址现在还连得上，就说明建立这轮
-// 接管的进程仍然活着（代理端口是它开的）——那不是遗留状态，清了只会让对方的加速静默
-// 失效（对方界面照旧显示「已启用」）。多实例/换端口跑的时候尤其容易踩到。
 func RecoverStale(log *slog.Logger) {
 	if log == nil {
 		log = slog.Default()
@@ -821,7 +630,6 @@ func RecoverStale(log *slog.Logger) {
 	}
 }
 
-// addrAlive 报告 addr 上是否已经有进程在监听：用来判断遗留的系统代理状态是否还「活着」。
 func addrAlive(addr string) bool {
 	conn, err := net.DialTimeout("tcp", addr, 300*time.Millisecond)
 	if err != nil {
@@ -831,8 +639,6 @@ func addrAlive(addr string) bool {
 	return true
 }
 
-// staleOwnerAlive 报告状态文件里记录的接管是否仍然有效：拿到记录地址，且它还能连上。
-// 能连上说明建立这轮接管的进程还在跑（代理端口是它开的），这份状态不该被当作遗留清掉。
 func staleOwnerAlive() (string, bool) {
 	addr, ok := sysproxy.SavedAddr()
 	if !ok || !addrAlive(addr) {
@@ -841,7 +647,6 @@ func staleOwnerAlive() (string, bool) {
 	return addr, true
 }
 
-// equalStrings 比较两个字符串列表是否完全相同（顺序敏感：配置里的顺序会体现在界面上）。
 func equalStrings(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
@@ -852,4 +657,550 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+type CustomSite struct {
+	Pattern string `json:"pattern"`
+	MITM    bool   `json:"mitm"` // 是否同时走无 SNI 反代
+}
+
+// CustomSites 返回当前全部自定义站点：普通白名单与反代名单合并成一行一条。
+func (a *App) CustomSites() []CustomSite {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return customSitesOf(a.cfg.Custom)
+}
+
+func customSitesOf(c config.CustomConfig) []CustomSite {
+	mitm := make(map[string]bool, len(c.MITMDomains))
+	for _, d := range c.MITMDomains {
+		mitm[d] = true
+	}
+	out := make([]CustomSite, 0, len(c.Domains)+len(c.MITMDomains))
+	seen := make(map[string]bool, len(c.Domains)+len(c.MITMDomains))
+	for _, d := range c.Domains {
+		if seen[d] {
+			continue
+		}
+		seen[d] = true
+		out = append(out, CustomSite{Pattern: d, MITM: mitm[d]})
+	}
+	for _, d := range c.MITMDomains {
+		if seen[d] {
+			continue
+		}
+		seen[d] = true
+		out = append(out, CustomSite{Pattern: d, MITM: true})
+	}
+	return out
+}
+
+// AddCustomSite 校验并添加一个自定义站点，返回规范化后的域名。
+func (a *App) AddCustomSite(raw string) (string, error) {
+	p, err := config.NormalizePattern(raw)
+	if err != nil {
+		return "", err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.checkRunningLocked(); err != nil {
+		return "", err
+	}
+	if containsString(a.cfg.Custom.Domains, p) {
+		return p, fmt.Errorf("%s 已经在自定义站点里", p)
+	}
+	next := a.cfg.Custom
+	next.Domains = append(append([]string(nil), next.Domains...), p)
+	if err := a.applyCustomLocked(next); err != nil {
+		return "", err
+	}
+	a.log.Info("已添加自定义站点", "domain", p)
+	return p, nil
+}
+
+func (a *App) RemoveCustomSite(pattern string) error {
+	p := strings.ToLower(strings.TrimSpace(pattern))
+	if p == "" {
+		return fmt.Errorf("域名不能为空")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.checkRunningLocked(); err != nil {
+		return err
+	}
+	next := config.CustomConfig{Domains: removeString(a.cfg.Custom.Domains, p), MITMDomains: removeString(a.cfg.Custom.MITMDomains, p)}
+	if len(next.Domains) == len(a.cfg.Custom.Domains) && len(next.MITMDomains) == len(a.cfg.Custom.MITMDomains) {
+		return fmt.Errorf("%s 不在自定义站点里", p)
+	}
+	if err := a.applyCustomLocked(next); err != nil {
+		return err
+	}
+	a.log.Info("已删除自定义站点", "domain", p)
+	return nil
+}
+
+func (a *App) SetCustomSiteMITM(pattern string, on bool) error {
+	p := strings.ToLower(strings.TrimSpace(pattern))
+	if p == "" {
+		return fmt.Errorf("域名不能为空")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.checkRunningLocked(); err != nil {
+		return err
+	}
+	if !containsString(a.cfg.Custom.Domains, p) && !containsString(a.cfg.Custom.MITMDomains, p) {
+		return fmt.Errorf("%s 不在自定义站点里", p)
+	}
+	next := config.CustomConfig{Domains: append([]string(nil), a.cfg.Custom.Domains...), MITMDomains: append([]string(nil), a.cfg.Custom.MITMDomains...)}
+	if on {
+		if !containsString(next.Domains, p) {
+			next.Domains = append(next.Domains, p)
+		}
+		if !containsString(next.MITMDomains, p) {
+			next.MITMDomains = append(next.MITMDomains, p)
+		}
+	} else {
+		next.MITMDomains = removeString(next.MITMDomains, p)
+	}
+	if err := a.applyCustomLocked(next); err != nil {
+		return err
+	}
+	a.log.Info("自定义站点的反代设置已更新", "domain", p, "mitm", on)
+	return nil
+}
+
+func (a *App) applyCustomLocked(next config.CustomConfig) error {
+	rs, err := rules.Load(a.svcIDs)
+	if err != nil {
+		return err
+	}
+	patterns := append(append([]string(nil), next.Domains...), next.MITMDomains...)
+	rs.AddPatterns(patterns)
+	a.applyRulesLocked(rs, a.svcIDs, next, a.cfg.MITM.Domains)
+	a.saveConfigLocked()
+	return nil
+}
+
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if strings.EqualFold(v, s) {
+			return true
+		}
+	}
+	return false
+}
+
+func removeString(list []string, s string) []string {
+	out := make([]string, 0, len(list))
+	for _, v := range list {
+		if strings.EqualFold(v, s) {
+			continue
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+var (
+	hookMu          sync.Mutex
+	pauseExpireHook = func(a *App) error {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.resumeLocked("定时暂停到期")
+	}
+	autoResumeRetry = time.Minute
+)
+
+func currentHooks() (func(*App) error, time.Duration) {
+	hookMu.Lock()
+	defer hookMu.Unlock()
+	return pauseExpireHook, autoResumeRetry
+}
+
+func setPauseHooks(h func(*App) error, retry time.Duration) func() {
+	hookMu.Lock()
+	oldH, oldR := pauseExpireHook, autoResumeRetry
+	pauseExpireHook, autoResumeRetry = h, retry
+	hookMu.Unlock()
+	return func() {
+		hookMu.Lock()
+		pauseExpireHook, autoResumeRetry = oldH, oldR
+		hookMu.Unlock()
+	}
+}
+
+// PauseFor 暂停加速，并在 d 之后自动恢复；d <= 0 表示一直暂停到手动恢复（等同 StopAll）。
+func (a *App) armAutoResumeLocked(d time.Duration) {
+	a.pauseGen++
+	gen := a.pauseGen
+	a.pauseUntil = time.Now().Add(d)
+	time.AfterFunc(d, func() { a.autoResume(gen) })
+}
+
+func (a *App) PauseFor(d time.Duration) error {
+	if d <= 0 {
+		return a.StopAll()
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var err error
+	if !a.paused.active() {
+		err = a.stopAllLocked()
+	}
+	if !a.paused.active() {
+		return err
+	}
+	a.armAutoResumeLocked(d)
+	a.log.Info("已暂停加速，将在到期后自动恢复", "after", d.String())
+	return err
+}
+
+func (a *App) autoResume(gen int64) {
+	a.mu.Lock()
+	if gen != a.pauseGen || !a.paused.active() {
+		a.mu.Unlock()
+		return
+	}
+	a.pauseGen++
+	a.pauseUntil = time.Time{}
+	a.mu.Unlock()
+	hook, retry := currentHooks()
+	if err := hook(a); err != nil {
+		a.mu.Lock()
+		if a.paused.active() {
+			a.armAutoResumeLocked(retry)
+		}
+		a.mu.Unlock()
+		a.log.Warn("定时暂停到期，自动恢复未完全成功，稍后自动重试", "err", err, "retry", retry.String())
+		return
+	}
+	a.CheckHealth()
+}
+
+func (a *App) PauseDeadline() (time.Time, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.paused.active() || a.pauseUntil.IsZero() {
+		return time.Time{}, false
+	}
+	return a.pauseUntil, true
+}
+
+func (a *App) Probe(ctx context.Context, host string) selfcheck.Row {
+	a.mu.Lock()
+	res, running, mitmOn, patterns := a.res, a.runningLocked(), a.mitmCa != nil, append([]string(nil), a.cfg.MITMPatterns()...)
+	listen := ""
+	if a.ln != nil {
+		listen = a.ln.Addr().String()
+	}
+	a.mu.Unlock()
+	p := &selfcheck.Prober{Res: res, Listen: listen, ProxyUp: running, MITMOn: mitmOn, MITMPatterns: patterns, Timeout: 20 * time.Second}
+	if rows := p.Run(ctx, []string{host}); len(rows) > 0 {
+		return rows[0]
+	}
+	return selfcheck.Row{Host: host, Verdict: selfcheck.VerdictFail}
+}
+
+type Health struct {
+	State        string    `json:"state"` // ok / degraded / healing / paused / stopped
+	Reason       string    `json:"reason,omitempty"`
+	CheckedAt    time.Time `json:"checked_at,omitempty"`
+	LastHeal     time.Time `json:"last_heal,omitempty"`
+	HealCount    int64     `json:"heal_count"`
+	RecoverCount int64     `json:"recover_count"`
+	LastRecover  time.Time `json:"last_recover,omitempty"`
+}
+
+const (
+	HealthOK       = "ok"
+	HealthDegraded = "degraded"
+	HealthHealing  = "healing"
+	HealthPaused   = "paused"
+	HealthStopped  = "stopped"
+)
+
+const (
+	healthCheckEvery = 15 * time.Second
+	networkPollEvery = 5 * time.Second
+	recoverDebounce  = 3 * time.Second
+	dnsResetCooldown = 2 * time.Minute
+)
+
+const (
+	issueProxy       = "proxy"
+	issueDNS         = "dns"
+	issueSystemProxy = "system_proxy"
+)
+
+type healthIssue struct {
+	kind       string
+	reason     string
+	healable   bool
+	actionOnly bool
+}
+
+func (a *App) healthLoop(ctx context.Context) {
+	a.netMu.Lock()
+	a.netFingerprint = networkFingerprint()
+	a.netMu.Unlock()
+	a.CheckHealth()
+	netTick := time.NewTicker(networkPollEvery)
+	healthTick := time.NewTicker(healthCheckEvery)
+	defer netTick.Stop()
+	defer healthTick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-netTick.C:
+			a.checkNetworkChange()
+		case <-healthTick.C:
+			a.CheckHealth()
+		}
+	}
+}
+
+func (a *App) checkNetworkChange() {
+	fp := networkFingerprint()
+	a.netMu.Lock()
+	prev := a.netFingerprint
+	a.netFingerprint = fp
+	a.netMu.Unlock()
+	if !shouldRecover(prev, fp) {
+		return
+	}
+	a.log.Info("检测到网络接口变化，开始恢复", "reason", "网络接口变化")
+	go func() {
+		if err := a.RecoverNetwork("网络接口变化"); err != nil {
+			a.log.Warn("网络变化恢复未完全成功", "err", err)
+		}
+	}()
+}
+
+func shouldRecover(prev, next string) bool {
+	return next != "" && next != prev
+}
+
+// CheckHealth 执行一次健康检查，并在发现可自愈问题时尝试修复。
+// 返回检查后的快照；并发安全。
+func (a *App) CheckHealth() Health {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.checkHealthLocked()
+}
+
+func (a *App) checkHealthLocked() Health {
+	now := time.Now()
+	a.health.CheckedAt = now
+	if !a.runningLocked() {
+		a.health.State, a.health.Reason = HealthStopped, ""
+		return a.health
+	}
+	if a.paused.active() {
+		a.health.State, a.health.Reason = HealthPaused, ""
+		return a.health
+	}
+	issues := a.healthIssuesLocked()
+	var healed, reasons []string
+	for _, iss := range issues {
+		if !iss.healable {
+			reasons = append(reasons, iss.reason)
+			continue
+		}
+		if err := a.healIssueLocked(iss); err != nil {
+			reasons = append(reasons, iss.reason+"（自愈失败: "+err.Error()+"）")
+			continue
+		}
+		healed = append(healed, iss.kind)
+		if iss.actionOnly {
+			reasons = append(reasons, iss.reason)
+		}
+	}
+	if len(healed) > 0 {
+		a.health.LastHeal = now
+		a.health.HealCount += int64(len(healed))
+		a.log.Info("健康自愈完成", "actions", healed)
+	}
+	if len(reasons) > 0 {
+		a.health.State, a.health.Reason = HealthDegraded, strings.Join(reasons, "；")
+		return a.health
+	}
+	a.health.State, a.health.Reason = HealthOK, ""
+	return a.health
+}
+
+func (a *App) healthIssuesLocked() []healthIssue {
+	var out []healthIssue
+	if !addrAlive(a.proxyAddr()) {
+		out = append(out, healthIssue{kind: issueProxy, reason: "本地代理监听无响应", healable: true})
+	}
+	if dnsAllFailed(a.res.Health()) {
+		out = append(out, healthIssue{kind: issueDNS, reason: "所有 DoH 端点均失败", healable: time.Since(a.lastDNSReset) >= dnsResetCooldown, actionOnly: true})
+	}
+	if a.sysOn && !a.sysProxyHeld() {
+		out = append(out, healthIssue{kind: issueSystemProxy, reason: "系统代理" + proxyLossNote(sysLive()), healable: false})
+	}
+	return out
+}
+
+func (a *App) healIssueLocked(iss healthIssue) error {
+	switch iss.kind {
+	case issueProxy:
+		return a.restartProxyLocked()
+	case issueDNS:
+		a.lastDNSReset = time.Now()
+		a.res.Reset()
+		a.px.ResetNetwork()
+		if a.warm && a.loopCtx != nil {
+			go a.px.Warm(a.loopCtx, a.warmHosts(), 4)
+		}
+		a.log.Info("已重置 DNS 缓存与端点顺序，准备重新解析")
+	}
+	return nil
+}
+
+func (a *App) restartProxyLocked() error {
+	if a.stopped {
+		return nil
+	}
+	oldAddr := a.proxyAddr()
+	if a.srv != nil {
+		_ = a.srv.Close()
+	}
+	ln, err := net.Listen("tcp", oldAddr)
+	if err != nil {
+		fallback, ferr := net.Listen("tcp", freeLoopbackAddr(a.cfg.Listen))
+		if ferr != nil {
+			return fmt.Errorf("重新监听 %s 失败: %w", oldAddr, err)
+		}
+		ln = fallback
+	}
+	srv := &http.Server{Handler: a.px, ReadHeaderTimeout: 15 * time.Second}
+	a.ln, a.srv = ln, srv
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			a.log.Error("代理服务异常退出", "err", err)
+		}
+	}()
+	newAddr := ln.Addr().String()
+	if newAddr != oldAddr {
+		a.log.Warn("代理监听已重新绑定", "旧", oldAddr, "新", newAddr)
+	}
+	if a.sysOn {
+		if changed, rerr := sysRetarget(newAddr); rerr != nil {
+			a.log.Warn("系统代理换口失败（注册表可能仍指向旧端口）", "err", rerr)
+		} else if changed {
+			a.log.Info("系统代理已跟随代理端口更新", "addr", newAddr)
+		}
+	}
+	return nil
+}
+
+func (a *App) RecoverNetwork(reason string) error {
+	a.recoverMu.Lock()
+	defer a.recoverMu.Unlock()
+	a.mu.Lock()
+	if !a.runningLocked() || time.Since(a.lastRecover) < recoverDebounce {
+		a.mu.Unlock()
+		return nil
+	}
+	now := time.Now()
+	a.lastRecover = now
+	a.health.State, a.health.Reason, a.health.LastRecover = HealthHealing, reason, now
+	a.health.RecoverCount++
+	warm, loopCtx, warmHosts := a.warm, a.loopCtx, a.warmHosts()
+	a.mu.Unlock()
+	a.res.Reset()
+	a.px.ResetNetwork()
+	var errs []error
+	a.mu.Lock()
+	if a.sysOn {
+		addr := a.proxyAddr()
+		if held, err := sysHeld(addr); err != nil {
+			a.log.Debug("网络恢复：读取系统代理状态失败", "err", err)
+		} else if !held {
+			a.log.Warn("网络恢复：系统代理已被其他程序接管，保持不覆盖")
+		} else if changed, rerr := sysRetarget(addr); rerr != nil {
+			errs = append(errs, fmt.Errorf("更新系统代理地址: %w", rerr))
+		} else if changed {
+			a.log.Info("网络恢复：系统代理地址已更新", "addr", addr)
+		}
+	}
+	a.lastRecover = time.Now()
+	a.mu.Unlock()
+	if warm && loopCtx != nil {
+		go a.px.Warm(loopCtx, warmHosts, 4)
+	}
+	a.log.Info("网络恢复完成", "reason", reason)
+	a.CheckHealth()
+	return errors.Join(errs...)
+}
+
+func dnsAllFailed(hs []resolver.Health) bool {
+	if len(hs) == 0 {
+		return false
+	}
+	for _, h := range hs {
+		if h.LastError == "" {
+			return false
+		}
+	}
+	return true
+}
+
+type ifaceSnapshot struct {
+	Name  string
+	Flags net.Flags
+	MTU   int
+	Addrs []string
+}
+
+func networkFingerprint() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	snaps := make([]ifaceSnapshot, 0, len(ifaces))
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		ips := make([]string, 0, len(addrs))
+		for _, addr := range addrs {
+			ip, _, err := net.ParseCIDR(addr.String())
+			if err != nil {
+				ips = append(ips, addr.String())
+				continue
+			}
+			if ip.IsLoopback() {
+				continue
+			}
+			ips = append(ips, ip.String())
+		}
+		if len(ips) == 0 {
+			continue
+		}
+		sort.Strings(ips)
+		snaps = append(snaps, ifaceSnapshot{Name: iface.Name, Flags: iface.Flags, MTU: iface.MTU, Addrs: ips})
+	}
+	if len(snaps) == 0 {
+		return ""
+	}
+	return fingerprintSnapshots(snaps)
+}
+
+func fingerprintSnapshots(snaps []ifaceSnapshot) string {
+	out := append([]ifaceSnapshot(nil), snaps...)
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	var b strings.Builder
+	for _, s := range out {
+		fmt.Fprintf(&b, "%s|%d|%d|%s\n", s.Name, s.Flags, s.MTU, strings.Join(s.Addrs, ","))
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:8])
 }

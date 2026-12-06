@@ -1,7 +1,4 @@
 // Package mitm 管理「无 SNI 反代」所需的本地根证书（CA）及其安装状态。
-//
-// 安全边界：CA 私钥仅存放在本机 %APPDATA%\tongtu\ca.key；
-// 反代只对配置里显式列出的域名解密，其余流量保持端到端隧道（不解密）。
 package mitm
 
 import (
@@ -31,11 +28,10 @@ const (
 
 // CA 是本地根证书及其签发能力。
 type CA struct {
-	dir  string
-	cert *x509.Certificate
-	key  *ecdsa.PrivateKey
-	pem  []byte
-
+	dir   string
+	cert  *x509.Certificate
+	key   *ecdsa.PrivateKey
+	pem   []byte
 	mu    sync.Mutex
 	leafs map[string]*tls.Certificate
 }
@@ -61,7 +57,6 @@ func LoadOrCreate(dir string) (*CA, error) {
 	if !os.IsNotExist(cErr) && !os.IsNotExist(kErr) {
 		return nil, fmt.Errorf("读取本地 CA 失败: %w", errorsFirst(cErr, kErr))
 	}
-	// 私钥/证书任一缺失都重新生成，保证成对
 	ca, certOut, keyOut, err := generate()
 	if err != nil {
 		return nil, err
@@ -194,7 +189,6 @@ func Installed(ca *CA) (bool, error) {
 func Install(ca *CA) error {
 	certPath, _ := CertPaths(ca.dir)
 	if _, err := os.Stat(certPath); err != nil {
-		// 找不到文件时用临时文件兜底
 		tmp, terr := os.CreateTemp("", "tongtu-ca-*.crt")
 		if terr != nil {
 			return terr
@@ -245,9 +239,6 @@ func CertInstalled(dir string) (bool, error) {
 }
 
 // EnsureInstalled 确保根证书已安装到当前用户存储。
-//
-// ask 为 nil 时只检查不安装；非 nil 时把说明文字交给它询问用户，
-// 同意后才安装。返回值 installed 表示「最终是否处于已安装状态」。
 func EnsureInstalled(dir string, ask func(prompt string) bool) (installed bool, err error) {
 	ca, err := LoadOrCreate(dir)
 	if err != nil {

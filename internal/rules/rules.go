@@ -65,9 +65,6 @@ func BuiltinIDs() []string {
 }
 
 // AddPatterns 追加自定义域名模式（支持 "*.example.com"，含裸域），用于「加速自己的站点」。
-//
-// 与内置服务组的区别：这些域名不进服务组菜单、也不会被默认值合并覆盖；
-// 重复添加是幂等的（同一个模式只保留一份）。
 func (s *Set) AddPatterns(patterns []string) {
 	have := make(map[string]bool, len(s.custom))
 	for _, p := range s.custom {
@@ -143,9 +140,6 @@ func MatchPatterns(host string, patterns []string) bool {
 }
 
 // Hosts 返回去重后的预热主机名（保持规则内顺序）。
-//
-// 自定义域名的精确主机名也会进来；
-// 通配模式无法枚举，只能靠系统代理模式生效——这一点在文档里写清楚。
 func (s *Set) Hosts() []string {
 	seen := make(map[string]bool)
 	var out []string

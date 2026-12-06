@@ -1,7 +1,4 @@
 // Package icon 提供通途的应用图标（托盘与窗口共用）。
-//
-// Windows 使用 ICO（内含多尺寸），Linux 托盘使用彩色 PNG，
-// macOS 菜单栏使用透明底单色模板 PNG（随系统深浅色自适应反色）。
 package icon
 
 import (

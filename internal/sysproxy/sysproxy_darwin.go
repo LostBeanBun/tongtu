@@ -74,13 +74,11 @@ func readDarwinService(svc string) (darwinServiceState, error) {
 		return st, err
 	}
 	st.WebEnabled, st.WebServer, st.WebPort = parseNetworksetupProxy(string(webOut))
-
 	secOut, err := runNetworksetup("-getsecurewebproxy", svc)
 	if err != nil {
 		return st, err
 	}
 	st.SecureEnabled, st.SecureServer, st.SecurePort = parseNetworksetupProxy(string(secOut))
-
 	bypOut, err := runNetworksetup("-getproxybypassdomains", svc)
 	if err == nil {
 		for _, line := range strings.Split(string(bypOut), "\n") {
@@ -114,7 +112,6 @@ func platformReadValues() (*Values, error) {
 	if err != nil {
 		return nil, err
 	}
-
 	v := &Values{
 		ProxyEnable: ptr(uint(0)),
 		Extra:       extra,
@@ -161,7 +158,6 @@ func platformEnable(addr string, prev *Values) error {
 			return err
 		}
 	}
-
 	var applied int
 	var lastErr error
 	for _, svc := range services {
@@ -229,7 +225,6 @@ func platformRestore(target *Values) error {
 			webState = "on"
 		}
 		apply(st.Service, "还原 HTTP 代理", "-setwebproxystate", st.Service, webState)
-
 		if st.SecureServer != "" && st.SecurePort != "" && st.SecurePort != "0" {
 			apply(st.Service, "设置 HTTPS 代理", "-setsecurewebproxy", st.Service, st.SecureServer, st.SecurePort)
 		}
@@ -238,7 +233,6 @@ func platformRestore(target *Values) error {
 			secState = "on"
 		}
 		apply(st.Service, "还原 HTTPS 代理", "-setsecurewebproxystate", st.Service, secState)
-
 		if len(st.Bypass) == 0 {
 			apply(st.Service, "还原绕过列表", "-setproxybypassdomains", st.Service, "Empty")
 		} else {

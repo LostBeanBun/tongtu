@@ -1,8 +1,4 @@
 // Package update 提供「手动检查更新」：查询 GitHub 最新 Release 并与当前版本比较。
-//
-// 只做检查，不做下载与自动替换——通途是绿色单文件，更新就是「下新的 exe 覆盖旧的」；
-// 自动替换正在运行的 exe 既不可靠也不安全，还需要额外处理文件占用与回滚。
-// 用户可在托盘点「检查更新」，看到新版本后由浏览器打开 Release 页面自行下载。
 package update
 
 import (
@@ -24,7 +20,6 @@ var ErrNoRelease = errors.New("仓库还没有发布版本")
 // Repo 是官方仓库（owner/name）。
 const Repo = "LostBeanBun/tongtu"
 
-// maxBody 限制响应体大小：GitHub 的 Release JSON 只有几 KB，读太多纯属浪费。
 const maxBody = 256 << 10
 
 // Result 是一次检查的结论。
@@ -54,11 +49,6 @@ func Default() Checker {
 }
 
 // Check 查询最新 Release 并与 current 比较。
-//
-// 错误分三种，调用方要分开对待：
-//   - ErrNoRelease：仓库还没发布版本（正常状态，不是网络故障）；
-//   - 其他错误：网络不通 / 限流 / 响应异常，提示用户稍后再试；
-//   - nil：结论在 Result 里（Newer 决定是「已是最新」还是「有新版」）。
 func (c Checker) Check(ctx context.Context, current string) (Result, error) {
 	res := Result{Current: current}
 	base := strings.TrimRight(c.BaseURL, "/")
@@ -71,11 +61,9 @@ func (c Checker) Check(ctx context.Context, current string) (Result, error) {
 	if err != nil {
 		return res, err
 	}
-	// GitHub 要求带 User-Agent；版本号一并放进去，对方看日志时能区分是哪个版本在查。
 	req.Header.Set("User-Agent", "tongtu/"+strings.TrimPrefix(current, "v"))
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-
 	client := c.Client
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
@@ -85,7 +73,6 @@ func (c Checker) Check(ctx context.Context, current string) (Result, error) {
 		return res, fmt.Errorf("无法连接 GitHub：%w", err)
 	}
 	defer resp.Body.Close()
-
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotFound:
@@ -95,7 +82,6 @@ func (c Checker) Check(ctx context.Context, current string) (Result, error) {
 	default:
 		return res, fmt.Errorf("GitHub 返回 HTTP %d", resp.StatusCode)
 	}
-
 	var payload struct {
 		TagName     string    `json:"tag_name"`
 		HTMLURL     string    `json:"html_url"`
@@ -121,7 +107,6 @@ func (c Checker) Check(ctx context.Context, current string) (Result, error) {
 		res.URL = "https://github.com/" + repo + "/releases"
 	}
 	res.Published = payload.PublishedAt
-
 	cmp, err := Compare(current, latest)
 	if err != nil {
 		return res, err
@@ -131,11 +116,6 @@ func (c Checker) Check(ctx context.Context, current string) (Result, error) {
 }
 
 // Compare 比较两个语义化版本：a<b 返回 -1，相等返回 0，a>b 返回 1。
-//
-// 规则（够用即可，不追求完整的 semver 实现）：
-//   - 忽略 v/V 前缀与 +build 元数据；
-//   - 只比较主.次.修订三段数字，缺段按 0（"0.4" 等于 "0.4.0"）；
-//   - 预发布后缀（-dev、-rc1）比同号正式版小：本地开发版看到同号正式发布时应当提示有新版。
 func Compare(a, b string) (int, error) {
 	x, preA, err := parseVersion(a)
 	if err != nil {
@@ -167,7 +147,6 @@ func Compare(a, b string) (int, error) {
 	}
 }
 
-// parseVersion 拆出三段数字与预发布后缀。
 func parseVersion(s string) ([3]int, string, error) {
 	var nums [3]int
 	orig := s

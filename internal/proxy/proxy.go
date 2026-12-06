@@ -1,4 +1,3 @@
-// Package proxy 实现按域名白名单分流的本地正向代理（HTTP 转发 + HTTPS CONNECT 隧道）。
 package proxy
 
 import (
@@ -9,16 +8,15 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-
 	"tongtu/internal/mitm"
 	"tongtu/internal/resolver"
 	"tongtu/internal/rules"
 )
 
-// Snapshot 是代理的运行统计快照。
 type Snapshot struct {
 	Requests int64 `json:"requests"`
 	Tunnels  int64 `json:"tunnels"` // 累计 CONNECT 隧道数
@@ -36,22 +34,14 @@ type counters struct {
 }
 
 // Proxy 是一个本地正向代理：
-//   - 白名单命中的域名：经 DoH 干净解析后直连（绕过 DNS 污染）
-//   - 其余流量：完全直通，行为与直连一致
-//   - 启用 MITM 后：SNI 被封锁的域名在本地解密、出站剥离 SNI（见 mitm.go）
 type Proxy struct {
-	// ruleSet 可运行时替换（托盘切换加速服务组），读写走原子指针。
-	ruleSet atomic.Pointer[rules.Set]
-	lookup  LookupFunc
-	log     *slog.Logger
-	dialer  *net.Dialer
-	tr      *http.Transport
-	rp      *httputil.ReverseProxy
-	c       counters
-
-	// 无 SNI 反代（可选，EnableMITM 启用；可用 DisableMITM 热停用）
-	// mitmMu 保护下列字段的替换；mitmActive 是热路径的开关标志。
-	// 注意：停用只翻标志、不清空字段，使已在途的连接仍能安全使用旧的反代组件。
+	ruleSet           atomic.Pointer[rules.Set]
+	lookup            LookupFunc
+	log               *slog.Logger
+	dialer            *net.Dialer
+	tr                *http.Transport
+	rp                *httputil.ReverseProxy
+	c                 counters
 	mitmMu            sync.RWMutex
 	mitmActive        atomic.Bool
 	mitmCa            *mitm.CA
@@ -61,15 +51,10 @@ type Proxy struct {
 	mtr               *http.Transport
 	mrp               *httputil.ReverseProxy
 	mitmHandler       http.Handler
-
-	goodMu sync.Mutex
-	good   map[string]goodEntry
-
-	// allowLoopback 仅供测试：允许候选 IP 为回环地址（注入本地假上游）
-	allowLoopback bool
-
-	// warmPort 仅供测试：启动预热拨号的目标端口（生产恒为 443）。
-	warmPort string
+	goodMu            sync.Mutex
+	good              map[string]goodEntry
+	allowLoopback     bool
+	warmPort          string
 }
 
 // LookupFunc 解析主机名到 IP 列表（生产实现为 resolver.Resolver.Lookup）。
@@ -105,8 +90,6 @@ func NewWithLookup(rs *rules.Set, lookup LookupFunc, log *slog.Logger) *Proxy {
 		DisableCompression:    true, // 纯透传，不改写 body
 	}
 	p.rp = &httputil.ReverseProxy{
-		// 用 Rewrite（Director 已废弃）：它还会顺手丢掉客户端自带的
-		// Forwarded / X-Forwarded-* 头，转发更「透明」。
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			if pr.Out.URL.Scheme == "" {
 				pr.Out.URL.Scheme = "http"
@@ -124,12 +107,6 @@ func NewWithLookup(rs *rules.Set, lookup LookupFunc, log *slog.Logger) *Proxy {
 	return p
 }
 
-// stripAltSvc 删除上游响应里的 Alt-Svc 广告（HTTP/3 提示）。
-//
-// 为什么要删：反代路径的本地解密只监听 TCP；浏览器若读到 Alt-Svc 会去尝试
-// QUIC(UDP:443)，而本地并没有对应的 UDP 监听，白白多一次注定失败的握手
-// （表现为首次加载多等几秒）。
-// 经代理的 HTTPS 看不到响应头（端到端加密），那里由浏览器「走代理时不用 QUIC」兜住。
 func stripAltSvc(resp *http.Response) error {
 	resp.Header.Del("Alt-Svc")
 	return nil
@@ -154,14 +131,12 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "tongtu proxy: 请求必须使用绝对 URI", http.StatusBadRequest)
 			return
 		}
-		// 兼容使用 origin-form 直连代理的客户端
 		r.URL.Scheme = "http"
 		r.URL.Host = r.Host
 	}
 	p.rp.ServeHTTP(w, r)
 }
 
-// handleConnect 处理 HTTPS 隧道：不解密内容，仅接管上游解析与拨号。
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	target := r.Host
 	if target == "" {
@@ -171,13 +146,10 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if _, _, err := net.SplitHostPort(target); err != nil {
 		target = net.JoinHostPort(target, "443")
 	}
-
-	// SNI 被封锁的域名：本地解密 + 出站剥离 SNI（见 mitm.go）
 	if p.mitmMatch(stripPort(target)) {
 		p.handleMITMConnect(w, r, target)
 		return
 	}
-
 	up, err := p.dialContext(r.Context(), "tcp", target)
 	if err != nil {
 		p.log.Debug("CONNECT 上游拨号失败", "target", target, "err", err)
@@ -200,7 +172,6 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		_ = up.Close()
 		return
 	}
-
 	up = &countingConn{Conn: up, in: &p.c.bytesIn, out: &p.c.bytesOut}
 	p.c.tunnels.Add(1)
 	p.c.active.Add(1)
@@ -224,8 +195,6 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}()
 }
 
-// dialRace 并发尝试候选 IP（Happy Eyeballs 式）：首个成功者胜出，返回其连接与所用 IP。
-// 用于避免坏 IP 逐个超时造成的长等待。fn 负责单个候选的建连（可含 TLS 握手）。
 func dialRace(ctx context.Context, ips []net.IP, fn func(context.Context, net.IP) (net.Conn, error)) (net.Conn, net.IP, error) {
 	if len(ips) == 0 {
 		return nil, nil, fmt.Errorf("无候选 IP")
@@ -256,7 +225,6 @@ func dialRace(ctx context.Context, ips []net.IP, fn func(context.Context, net.IP
 		r := <-ch
 		if r.err == nil {
 			cancel()
-			// 回收其余仍可能成功建立的连接，避免泄漏
 			remaining := len(ips) - idx - 1
 			go func(n int) {
 				for k := 0; k < n; k++ {
@@ -274,8 +242,6 @@ func dialRace(ctx context.Context, ips []net.IP, fn func(context.Context, net.IP
 	return nil, nil, firstErr
 }
 
-// dialContext 是全流量的统一拨号入口：
-// 白名单域名走干净解析（并查多端点候选，逐 IP 快速失败），未命中或解析不可用时回退系统解析。
 func (p *Proxy) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	rs := p.ruleSet.Load()
@@ -298,8 +264,6 @@ func (p *Proxy) dialContext(ctx context.Context, network, addr string) (net.Conn
 	return p.dialer.DialContext(ctx, network, addr)
 }
 
-// whitelistIPs 返回白名单域名的干净候选 IP：优先并查多端点（LookupAll），
-// 不可用时回退单端点 Lookup（测试注入路径）。
 func (p *Proxy) whitelistIPs(ctx context.Context, host string) []net.IP {
 	if p.lookupAll != nil {
 		cctx, cancel := context.WithTimeout(ctx, 6*time.Second)
@@ -327,7 +291,6 @@ func (p *Proxy) Snapshot() Snapshot {
 	}
 }
 
-// countingConn 在转发过程中累计字节数。
 type countingConn struct {
 	net.Conn
 	in, out *atomic.Int64
@@ -347,4 +310,71 @@ func (c *countingConn) Write(p []byte) (int, error) {
 		c.out.Add(int64(n))
 	}
 	return n, err
+}
+
+func (p *Proxy) Warm(ctx context.Context, hosts []string, workers int) {
+	if workers <= 0 {
+		workers = 4
+	}
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for _, h := range hosts {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h == "" {
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return
+		}
+		wg.Add(1)
+		go func(h string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			p.warmOne(ctx, h)
+		}(h)
+	}
+	wg.Wait()
+}
+
+func (p *Proxy) warmOne(ctx context.Context, host string) {
+	if ctx.Err() != nil {
+		return // 预热期间服务已经在退出：不发任何请求
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	if p.mitmMatch(host) {
+		if _, ok := p.goodIP(host); ok {
+			return // 已有优选，无需重复
+		}
+		candidates := p.mitmCandidates(ctx, host)
+		if len(candidates) == 0 {
+			p.log.Debug("预热：反代域名无干净候选", "host", host)
+			return
+		}
+		port := p.warmPort
+		if port == "" {
+			port = "443"
+		}
+		conn, ip, err := dialRace(ctx, candidates, func(cctx context.Context, ip net.IP) (net.Conn, error) {
+			return p.dialOneNoSNI(cctx, "tcp", port, ip)
+		})
+		if err != nil {
+			p.log.Debug("预热：反代候选全部失败", "host", host, "candidates", len(candidates), "err", err)
+			return
+		}
+		_ = conn.Close()
+		p.rememberGood(host, ip)
+		p.log.Info("预热完成（无 SNI 反代优选）", "host", host, "ip", ip)
+		return
+	}
+	if ips := p.whitelistIPs(ctx, host); len(ips) > 0 {
+		p.log.Debug("预热完成（干净解析）", "host", host, "ips", len(ips))
+	} else {
+		p.log.Debug("预热：无干净解析结果", "host", host)
+	}
 }
