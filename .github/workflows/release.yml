@@ -80,7 +80,7 @@ jobs:
             goarch: arm64
             cgo: "1"
           - name: macOS amd64
-            os: macos-13
+            os: macos-14
             goos: darwin
             goarch: amd64
             cgo: "1"
@@ -132,7 +132,12 @@ jobs:
             if [[ -n "${!name:-}" ]]; then configured=1; fi
           done
           if [[ "$configured" -eq 0 ]]; then
-            echo "未配置签名凭据，保留未签名应用包"
+            echo "未配置签名凭据，使用 ad-hoc 签名并重新打包"
+            ver=$(tr -d '[:space:]' < VERSION)
+            codesign --force --deep --sign - dist/Tongtu.app
+            codesign --verify --deep --strict dist/Tongtu.app
+            rm -f "dist/tongtu-${ver}-darwin-${{ matrix.goarch }}.tar.gz"
+            tar -C dist -czf "dist/tongtu-${ver}-darwin-${{ matrix.goarch }}.tar.gz" Tongtu.app
             exit 0
           fi
           for name in MACOS_CERTIFICATE_P12 MACOS_CERTIFICATE_PASSWORD MACOS_SIGNING_IDENTITY APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD; do

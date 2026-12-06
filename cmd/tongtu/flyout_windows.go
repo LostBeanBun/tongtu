@@ -36,7 +36,6 @@ const (
 	wsPopup        = 0x80000000
 	wsExTopMost    = 0x00000008
 	wsExToolWindow = 0x00000080
-	swShowNoAct    = 4
 	dtLeft         = 0x0000
 	dtVCenter      = 0x0004
 	dtSingleLine   = 0x0020
@@ -626,6 +625,7 @@ func (f *flyoutWindow) runToggle(act windowActions, id string) {
 			ok, cerr := act.EnsureCert()
 			if cerr != nil {
 				slog.Warn("安装根证书失败", "err", cerr)
+				messageBox("通途 Tongtu — 安装根证书失败", cerr.Error(), mbOK|mbIconError)
 			}
 			if cerr != nil || !ok {
 				if act.Refresh != nil {
