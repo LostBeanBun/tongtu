@@ -54,3 +54,30 @@ func TestWaitProcessExitGoneImmediately(t *testing.T) {
 		t.Error("pid<=0 时应返回 false")
 	}
 }
+
+func TestFlyoutToARGBAndRoundRectPoints(t *testing.T) {
+	// Win32 COLORREF 0x00BBGGRR (#0067C0 -> B=0xC0, G=0x67, R=0x00 -> 0x00C06700)
+	if got := toARGB(0x00C06700, 0xFF); got != 0xFF0067C0 {
+		t.Errorf("toARGB 转换异常: got 0x%08X, want 0xFF0067C0", got)
+	}
+	pts := roundRectPoints(rectT{Left: 10, Top: 20, Right: 110, Bottom: 60}, 8)
+	if pts[0] != pts[len(pts)-1] {
+		t.Errorf("圆角路径首尾点未闭合: start=%+v end=%+v", pts[0], pts[len(pts)-1])
+	}
+	// 半径超过宽高一半时应自动钳位，不能越界
+	clamped := roundRectPoints(rectT{Left: 0, Top: 0, Right: 40, Bottom: 20}, 50)
+	if clamped[0].X != 10 || clamped[0].Y != 0 {
+		t.Errorf("圆角半径钳位异常: start=%+v", clamped[0])
+	}
+}
+
+func TestFlyoutPaletteContrast(t *testing.T) {
+	light := currentFlyoutPalette(false, stateOK)
+	dark := currentFlyoutPalette(true, stateOK)
+	if light.bg == light.card || dark.bg == dark.card {
+		t.Error("Win11 Fluent 卡片底色应与面板底色有区分")
+	}
+	if dark.switchOffBorder == dark.bg || dark.switchOffThumb == dark.bg {
+		t.Error("深色模式下关闭态开关边框与滑块不能与底色相同")
+	}
+}

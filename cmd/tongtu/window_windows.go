@@ -37,6 +37,7 @@ const (
 	wmSetFont, wmCommand, wmVScroll, wmCtlColorEdit    = 0x0030, 0x0111, 0x0115, 0x0133
 	wmCtlColorStatic, wmPowerBroadcast, wmDpiChanged   = 0x0138, 0x0218, 0x02E0
 	wmThemeChanged, wmContextMenu, wmCopy, wmGetMinMax = 0x031A, 0x007B, 0x0301, 0x0024
+	wmAppQuit                                          = 0x8001
 	emSetSel, emReplaceSel, emGetTextLen               = 0x00B1, 0x00C2, 0x000E
 	wsOverlappedWindow, wsChild, wsVisible             = 0x00CF0000, 0x40000000, 0x10000000
 	wsVScroll, wsTabStop, wsClipChildren               = 0x00200000, 0x00010000, 0x02000000
@@ -634,6 +635,10 @@ func wndProc(hwnd windows.Handle, msg uint32, wparam uintptr, lparam unsafe.Poin
 	case wmClose:
 		procShowWindow.Call(uintptr(hwnd), swHide)
 		return 0
+	case wmAppQuit:
+		u32("DestroyWindow").Call(uintptr(hwnd))
+		u32("PostQuitMessage").Call(0)
+		return 0
 	case wmQueryEndSession:
 		runSessionEnd()
 		return 1
@@ -757,4 +762,19 @@ func runPowerResume() {
 	powerResumeLast = time.Now()
 	eventMu.Unlock()
 	fn("系统从睡眠恢复")
+}
+
+func closeUIWindows() {
+	lw.mu.Lock()
+	lh := lw.hwnd
+	lw.mu.Unlock()
+	if lh != 0 {
+		u32("PostMessageW").Call(uintptr(lh), wmAppQuit, 0, 0)
+	}
+	fw.mu.Lock()
+	fh := fw.hwnd
+	fw.mu.Unlock()
+	if fh != 0 {
+		u32("PostMessageW").Call(uintptr(fh), wmAppQuit, 0, 0)
+	}
 }

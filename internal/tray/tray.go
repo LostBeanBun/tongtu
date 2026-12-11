@@ -123,7 +123,7 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() erro
 				}
 			}
 			systray.SetOnTapped(tap)
-			if runtime.GOOS == "darwin" {
+			if shouldBindSecondaryTap(runtime.GOOS) {
 				systray.SetOnSecondaryTapped(tap)
 			}
 		}
@@ -388,3 +388,7 @@ func mark(on bool) string {
 
 func OpenPath(path string) error      { return openPath(path) }
 func OpenInNotepad(path string) error { return openInNotepad(path) }
+
+func shouldBindSecondaryTap(goos string) bool {
+	return goos == "darwin" || goos == "windows"
+}

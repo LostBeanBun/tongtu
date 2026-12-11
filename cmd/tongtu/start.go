@@ -172,7 +172,11 @@ var startCmd = &cobra.Command{
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 		shutdown := func() error {
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			if !flagNoTray {
+				tray.Exit()
+			}
+			closeUIWindows()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			var errs []error
 			if err := a.Shutdown(ctx); err != nil {
@@ -185,9 +189,6 @@ var startCmd = &cobra.Command{
 			}
 			if err := cs.Shutdown(ctx); err != nil {
 				errs = append(errs, err)
-			}
-			if !flagNoTray {
-				tray.Exit()
 			}
 			close(shutdownDone)
 			if len(errs) > 0 {

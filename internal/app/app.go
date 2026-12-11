@@ -242,8 +242,14 @@ func (a *App) Shutdown(ctx context.Context) error {
 		}
 	}
 	if srv != nil {
-		if err := srv.Shutdown(ctx); err != nil {
-			errs = append(errs, err)
+		srvCtx, srvCancel := context.WithTimeout(ctx, 2*time.Second)
+		err := srv.Shutdown(srvCtx)
+		srvCancel()
+		if err != nil {
+			_ = srv.Close()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				errs = append(errs, err)
+			}
 		}
 	}
 	a.log.Info("服务已停止，系统状态已还原")

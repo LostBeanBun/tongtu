@@ -81,3 +81,15 @@ func TestHostAlertDrivesTrayDialogs(t *testing.T) {
 		t.Errorf("错误提示应交给宿主界面：%v", f.notified)
 	}
 }
+
+func TestShouldBindSecondaryTap(t *testing.T) {
+	if !shouldBindSecondaryTap("windows") {
+		t.Error("windows 应绑定右键点击与左键一致")
+	}
+	if !shouldBindSecondaryTap("darwin") {
+		t.Error("darwin 应绑定右键点击与左键一致")
+	}
+	if shouldBindSecondaryTap("linux") {
+		t.Error("linux 不应绑定右键点击覆盖菜单")
+	}
+}

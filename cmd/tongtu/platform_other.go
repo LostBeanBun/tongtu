@@ -80,3 +80,4 @@ func setSessionEndHandler(func())        {}
 func setPowerResumeHandler(func(string)) {}
 func setDPIAware()                       {}
 func enableDarkMenus()                   {}
+func closeUIWindows()                    {}

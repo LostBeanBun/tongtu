@@ -62,7 +62,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if s.srv == nil {
 		return nil
 	}
-	return s.srv.Shutdown(ctx)
+	srvCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if err := s.srv.Shutdown(srvCtx); err != nil {
+		_ = s.srv.Close()
+		if err != context.DeadlineExceeded {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
