@@ -171,26 +171,14 @@ func (a *App) Start() error {
 	if a.ln != nil {
 		return fmt.Errorf("服务已在运行")
 	}
-	ln, err := net.Listen("tcp", a.cfg.Listen)
+	ln, err := a.listenProxyLocked(a.cfg.Listen)
 	if err != nil {
-		fallback, ferr := net.Listen("tcp", freeLoopbackAddr(a.cfg.Listen))
-		if ferr != nil {
-			return fmt.Errorf("监听 %s 失败: %w", a.cfg.Listen, err)
-		}
-		a.log.Warn("代理端口被占用，已改用空闲端口",
-			"配置", a.cfg.Listen, "实际", fallback.Addr().String())
-		ln = fallback
+		return fmt.Errorf("监听 %s 失败: %w", a.cfg.Listen, err)
 	}
-	a.ln = ln
-	a.srv = &http.Server{Handler: a.px, ReadHeaderTimeout: 15 * time.Second}
+	a.serveProxyLocked(ln)
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
 	a.loopCtx = ctx
-	go func() {
-		if err := a.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			a.log.Error("代理服务异常退出", "err", err)
-		}
-	}()
 	a.startedAt = time.Now()
 	if a.wantSysProxy {
 		if err := a.takeSysProxyLocked(); err != nil {
@@ -1061,21 +1049,11 @@ func (a *App) restartProxyLocked() error {
 	if a.srv != nil {
 		_ = a.srv.Close()
 	}
-	ln, err := net.Listen("tcp", oldAddr)
+	ln, err := a.listenProxyLocked(oldAddr)
 	if err != nil {
-		fallback, ferr := net.Listen("tcp", freeLoopbackAddr(a.cfg.Listen))
-		if ferr != nil {
-			return fmt.Errorf("重新监听 %s 失败: %w", oldAddr, err)
-		}
-		ln = fallback
+		return fmt.Errorf("重新监听 %s 失败: %w", oldAddr, err)
 	}
-	srv := &http.Server{Handler: a.px, ReadHeaderTimeout: 15 * time.Second}
-	a.ln, a.srv = ln, srv
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			a.log.Error("代理服务异常退出", "err", err)
-		}
-	}()
+	a.serveProxyLocked(ln)
 	newAddr := ln.Addr().String()
 	if newAddr != oldAddr {
 		a.log.Warn("代理监听已重新绑定", "旧", oldAddr, "新", newAddr)
@@ -1088,6 +1066,29 @@ func (a *App) restartProxyLocked() error {
 		}
 	}
 	return nil
+}
+
+func (a *App) listenProxyLocked(addr string) (net.Listener, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err == nil {
+		return ln, nil
+	}
+	fallback, ferr := net.Listen("tcp", freeLoopbackAddr(a.cfg.Listen))
+	if ferr != nil {
+		return nil, err
+	}
+	a.log.Warn("代理端口被占用，已改用空闲端口", "配置", addr, "实际", fallback.Addr().String())
+	return fallback, nil
+}
+
+func (a *App) serveProxyLocked(ln net.Listener) {
+	srv := &http.Server{Handler: a.px, ReadHeaderTimeout: 15 * time.Second}
+	a.ln, a.srv = ln, srv
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			a.log.Error("代理服务异常退出", "err", err)
+		}
+	}()
 }
 
 func (a *App) RecoverNetwork(reason string) error {
