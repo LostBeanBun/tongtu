@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -192,15 +193,12 @@ func (a *App) Start() error {
 	}()
 	a.startedAt = time.Now()
 	if a.wantSysProxy {
-		if saved, err := sysEnable(a.proxyAddr()); err != nil {
+		if err := a.takeSysProxyLocked(); err != nil {
 			if errors.Is(err, sysproxy.ErrHeldByPeer) {
 				a.log.Warn("系统代理正被另一个通途实例持有，本次不接管", "err", err)
 			} else {
 				a.log.Error("接管系统代理失败", "err", err)
 			}
-		} else {
-			a.sysSaved = saved
-			a.sysOn = true
 		}
 	}
 	if a.warm {
@@ -236,12 +234,8 @@ func (a *App) Shutdown(ctx context.Context) error {
 	}
 	var errs []error
 	if sysOn {
-		out, err := sysDisable(saved, addr)
-		switch {
-		case err != nil:
+		if err := a.releaseSysProxy(saved, addr, "系统代理已被其他程序接管，退出时未还原（避免覆盖对方的设置）"); err != nil {
 			errs = append(errs, err)
-		case out == sysproxy.NotHeld:
-			a.log.Warn("系统代理已被其他程序接管，退出时未还原（避免覆盖对方的设置）")
 		}
 	}
 	if srv != nil {
@@ -270,18 +264,13 @@ func (a *App) SetMode(sys bool) error {
 	var errs []error
 	held := a.sysProxyHeld()
 	if sys && !held {
-		if saved, err := sysEnable(a.proxyAddr()); err != nil {
+		if err := a.takeSysProxyLocked(); err != nil {
 			errs = append(errs, err)
-		} else {
-			a.sysSaved, a.sysOn = saved, true
 		}
 	} else if !sys && held {
-		if out, err := sysDisable(a.sysSaved, a.proxyAddr()); err != nil {
+		if err := a.releaseSysProxy(a.sysSaved, a.proxyAddr(), "系统代理刚刚被其他程序接管，未还原（避免覆盖对方的设置）"); err != nil {
 			errs = append(errs, err)
 		} else {
-			if out == sysproxy.NotHeld {
-				a.log.Warn("系统代理刚刚被其他程序接管，未还原（避免覆盖对方的设置）")
-			}
 			a.sysOn, a.sysSaved = false, nil
 		}
 	}
@@ -433,13 +422,10 @@ func (a *App) stopAllLocked() error {
 		_ = a.disableMITMLocked()
 	}
 	if p.sys && a.sysOn {
-		if out, err := sysDisable(a.sysSaved, a.proxyAddr()); err != nil {
+		if err := a.releaseSysProxy(a.sysSaved, a.proxyAddr(), "系统代理已被其他程序接管，暂停时未还原（避免覆盖对方的设置）"); err != nil {
 			errs = append(errs, err)
 			p.sys = false
 		} else {
-			if out == sysproxy.NotHeld {
-				a.log.Warn("系统代理已被其他程序接管，暂停时未还原（避免覆盖对方的设置）")
-			}
 			a.sysOn, a.sysSaved = false, nil
 		}
 	}
@@ -478,10 +464,8 @@ func (a *App) resumeLocked(trigger string) error {
 		a.configureMITM(ca)
 	}
 	if p.sys && !a.sysOn {
-		if saved, err := sysEnable(a.proxyAddr()); err != nil {
+		if err := a.takeSysProxyLocked(); err != nil {
 			errs = append(errs, err)
-		} else {
-			a.sysSaved, a.sysOn = saved, true
 		}
 	}
 	a.paused = nil
@@ -531,6 +515,28 @@ func (a *App) mergedConfigLocked(path string) *config.Config {
 		MITMDomains: append([]string(nil), a.cfg.Custom.MITMDomains...),
 	}
 	return &merged
+}
+
+// takeSysProxyLocked 接管系统代理并记录原值；调用方需持有 a.mu。
+func (a *App) takeSysProxyLocked() error {
+	saved, err := sysEnable(a.proxyAddr())
+	if err != nil {
+		return err
+	}
+	a.sysSaved, a.sysOn = saved, true
+	return nil
+}
+
+// releaseSysProxy 还原系统代理；若已被其他程序接管只提示、不覆盖对方设置。
+func (a *App) releaseSysProxy(saved *sysproxy.Values, addr, notHeldMsg string) error {
+	out, err := sysDisable(saved, addr)
+	if err != nil {
+		return err
+	}
+	if out == sysproxy.NotHeld {
+		a.log.Warn(notHeldMsg)
+	}
+	return nil
 }
 
 func (a *App) sysProxyHeld() bool {
@@ -656,17 +662,7 @@ func staleOwnerAlive() (string, bool) {
 	return addr, true
 }
 
-func equalStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
+func equalStrings(a, b []string) bool { return slices.Equal(a, b) }
 
 type CustomSite struct {
 	Pattern string `json:"pattern"`
@@ -792,23 +788,11 @@ func (a *App) applyCustomLocked(next config.CustomConfig) error {
 }
 
 func containsString(list []string, s string) bool {
-	for _, v := range list {
-		if strings.EqualFold(v, s) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(list, func(v string) bool { return strings.EqualFold(v, s) })
 }
 
 func removeString(list []string, s string) []string {
-	out := make([]string, 0, len(list))
-	for _, v := range list {
-		if strings.EqualFold(v, s) {
-			continue
-		}
-		out = append(out, v)
-	}
-	return out
+	return slices.DeleteFunc(slices.Clone(list), func(v string) bool { return strings.EqualFold(v, s) })
 }
 
 var (
