@@ -91,6 +91,13 @@ type negativeEntry struct {
 // negativeTTL 是负缓存的存活时间。取值保守：域名恢复后最多等这么久就会重新解析。
 const negativeTTL = 10 * time.Second
 
+// 缓存容量上限：长时间运行（尤其浏览器访问大量长尾域名）时，过期条目不会自己消失，
+// 无上限会让 map 一直变大。达到上限时先清理过期条目，仍然满就淘汰一条随机条目。
+const (
+	maxCacheEntries    = 4096
+	maxNegativeEntries = 1024
+)
+
 type dohAnswer struct {
 	Name string `json:"name"`
 	Type int    `json:"type"`
@@ -701,10 +708,36 @@ func (r *Resolver) fromCache(host string) ([]net.IP, bool) {
 func (r *Resolver) store(host string, ips []net.IP, ttl time.Duration) {
 	cp := make([]net.IP, len(ips))
 	copy(cp, ips)
+	now := time.Now()
 	r.mu.Lock()
-	r.cache[host] = cacheEntry{ips: cp, exp: time.Now().Add(ttl)}
+	if len(r.cache) >= maxCacheEntries {
+		r.trimCacheLocked(now)
+	}
+	r.cache[host] = cacheEntry{ips: cp, exp: now.Add(ttl)}
 	delete(r.neg, host)
 	r.mu.Unlock()
+}
+
+// trimCacheLocked 在缓存满时腾位置：先限量清理过期条目（避免每次新域名都全表扫描），
+// 若仍然是满的，就随机淘汰一条（map 遍历起点随机，长期效果接近均匀）。
+func (r *Resolver) trimCacheLocked(now time.Time) {
+	removed := 0
+	for host, e := range r.cache {
+		if e.exp.After(now) {
+			continue
+		}
+		delete(r.cache, host)
+		if removed++; removed >= 64 {
+			break
+		}
+	}
+	if len(r.cache) < maxCacheEntries {
+		return
+	}
+	for host := range r.cache {
+		delete(r.cache, host)
+		break
+	}
 }
 
 func (r *Resolver) negativeFromCache(host string) (error, bool) {
@@ -720,6 +753,12 @@ func (r *Resolver) negativeFromCache(host string) (error, bool) {
 
 func (r *Resolver) storeNegative(host string, err error) {
 	r.mu.Lock()
+	if len(r.neg) >= maxNegativeEntries {
+		for k := range r.neg {
+			delete(r.neg, k)
+			break
+		}
+	}
 	r.neg[host] = negativeEntry{err: err, exp: time.Now().Add(negativeTTL)}
 	r.mu.Unlock()
 }

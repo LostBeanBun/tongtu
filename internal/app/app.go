@@ -132,7 +132,9 @@ func (a *App) checkRunningLocked() error {
 }
 
 func (a *App) configureMITM(ca *mitm.CA) {
-	a.px.EnableMITM(ca, func(host string) bool { return rules.MatchPatterns(host, a.cfg.MITMPatterns()) })
+	// 每次 CONNECT / SNI 握手都会问一次白名单：编译一次，避免每次都重新分配并规范化模式。
+	matcher := rules.NewMatcher(a.cfg.MITMPatterns())
+	a.px.EnableMITM(ca, matcher.Match)
 	a.mitmCa, a.mitmNote = ca, ""
 }
 

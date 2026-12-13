@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync/atomic"
 )
 
 //go:embed data/steam.json
@@ -32,6 +33,7 @@ var builtin = map[string][]byte{
 type Set struct {
 	services []Service
 	custom   []string // 自定义域名（来自配置 custom.domains / custom.mitm_domains）
+	matcher  atomic.Pointer[Matcher]
 }
 
 // Load 按 id 列表加载内置规则。
@@ -78,6 +80,8 @@ func (s *Set) AddPatterns(patterns []string) {
 		have[p] = true
 		s.custom = append(s.custom, p)
 	}
+	// 追加后整体重编译，匹配路径不需要再加锁。
+	s.matcher.Store(NewMatcher(s.patterns()))
 }
 
 // CustomPatterns 返回自定义模式的副本（界面展示与测试用）。
@@ -106,23 +110,7 @@ func Name(id string) string {
 
 // Match 判断 host（不含端口）是否命中白名单。
 func (s *Set) Match(host string) bool {
-	host = normalize(host)
-	if host == "" {
-		return false
-	}
-	for i := range s.services {
-		for _, pattern := range s.services[i].Domains {
-			if matchPattern(host, pattern) {
-				return true
-			}
-		}
-	}
-	for _, pattern := range s.custom {
-		if matchPattern(host, pattern) {
-			return true
-		}
-	}
-	return false
+	return s.cachedMatcher().Match(host)
 }
 
 // MatchPatterns 判断 host（不含端口）是否命中任一通配模式（支持 "*.example.com"）。

@@ -682,6 +682,59 @@ func TestTransportFailureIsNotNegativelyCached(t *testing.T) {
 	}
 }
 
+func TestCacheStaysBounded(t *testing.T) {
+	r := newTestResolver("https://doh.invalid/dns-query")
+	ip := net.IPv4(1, 2, 3, 4)
+	for i := 0; i < maxCacheEntries+500; i++ {
+		r.store(fmt.Sprintf("h%d.example", i), []net.IP{ip}, time.Minute)
+	}
+	r.mu.Lock()
+	n := len(r.cache)
+	r.mu.Unlock()
+	if n > maxCacheEntries {
+		t.Fatalf("缓存超过上限：%d > %d", n, maxCacheEntries)
+	}
+	// 最新写入的条目必须还在（先腾位置再写入）。
+	if _, ok := r.fromCache(fmt.Sprintf("h%d.example", maxCacheEntries+499)); !ok {
+		t.Fatal("最新写入的条目不应被淘汰")
+	}
+}
+
+func TestCacheTrimDropsExpiredFirst(t *testing.T) {
+	r := newTestResolver("https://doh.invalid/dns-query")
+	ip := net.IPv4(1, 2, 3, 4)
+	for i := 0; i < maxCacheEntries; i++ {
+		r.store(fmt.Sprintf("old%d.example", i), []net.IP{ip}, -time.Second) // 已过期
+	}
+	for i := 0; i < 100; i++ {
+		r.store(fmt.Sprintf("new%d.example", i), []net.IP{ip}, time.Minute)
+	}
+	r.mu.Lock()
+	n := len(r.cache)
+	r.mu.Unlock()
+	if n > maxCacheEntries {
+		t.Fatalf("缓存超过上限：%d", n)
+	}
+	for i := 0; i < 100; i++ {
+		if _, ok := r.fromCache(fmt.Sprintf("new%d.example", i)); !ok {
+			t.Fatalf("新条目 new%d.example 被误删", i)
+		}
+	}
+}
+
+func TestNegativeCacheStaysBounded(t *testing.T) {
+	r := newTestResolver("https://doh.invalid/dns-query")
+	for i := 0; i < maxNegativeEntries+200; i++ {
+		r.storeNegative(fmt.Sprintf("bad%d.example", i), fmt.Errorf("boom"))
+	}
+	r.mu.Lock()
+	n := len(r.neg)
+	r.mu.Unlock()
+	if n > maxNegativeEntries {
+		t.Fatalf("负缓存超过上限：%d > %d", n, maxNegativeEntries)
+	}
+}
+
 func waitRemoteIPs(t *testing.T, rh *remoteHosts, host string) []net.IP {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

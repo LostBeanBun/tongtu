@@ -41,6 +41,9 @@ func (p *Proxy) SetLookupAllUncached(f LookupAllFunc) {
 // EnableMITM 装配无 SNI 反代：ca 为本地根证书，match 判断 host 是否需要反代。
 // 可在 New 之后随时调用；重复调用会整体替换名单与证书（托盘运行时开关用）。
 func (p *Proxy) EnableMITM(ca *mitm.CA, match func(host string) bool) {
+	if p.bufPool == nil {
+		p.bufPool = newProxyBufferPool()
+	}
 	mtr := &http.Transport{
 		DialTLSContext:        p.dialTLSNoSNI,
 		ForceAttemptHTTP2:     false,
@@ -62,6 +65,7 @@ func (p *Proxy) EnableMITM(ca *mitm.CA, match func(host string) bool) {
 		},
 		Transport:      mtr,
 		ModifyResponse: stripAltSvc,
+		BufferPool:     p.bufPool,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			p.log.Warn("无 SNI 反代失败", "host", r.Host, "err", err)
 			http.Error(w, "bad gateway: "+err.Error(), http.StatusBadGateway)

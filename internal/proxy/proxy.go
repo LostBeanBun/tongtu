@@ -57,6 +57,7 @@ type Proxy struct {
 	allowLoopback     bool
 	warmPort          string
 	hosts             *hostTable
+	bufPool           *proxyBufferPool
 }
 
 // LookupFunc 解析主机名到 IP 列表（生产实现为 resolver.Resolver.Lookup）。
@@ -79,8 +80,9 @@ func NewWithLookup(rs *rules.Set, lookup LookupFunc, log *slog.Logger) *Proxy {
 			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
 		},
-		good:  make(map[string]goodEntry),
-		hosts: newHostTable(maxTrackedHosts),
+		good:    make(map[string]goodEntry),
+		hosts:   newHostTable(maxTrackedHosts),
+		bufPool: newProxyBufferPool(),
 	}
 	p.ruleSet.Store(rs)
 	p.tr = &http.Transport{
@@ -102,6 +104,7 @@ func NewWithLookup(rs *rules.Set, lookup LookupFunc, log *slog.Logger) *Proxy {
 		},
 		Transport:      &countingTransport{base: p.tr, c: &p.c, hosts: p.hosts},
 		ModifyResponse: stripAltSvc,
+		BufferPool:     p.bufPool,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			p.log.Debug("HTTP 转发失败", "host", r.Host, "err", err)
 			http.Error(w, "bad gateway: "+err.Error(), http.StatusBadGateway)
