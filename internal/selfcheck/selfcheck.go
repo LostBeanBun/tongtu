@@ -217,17 +217,8 @@ func mitmMark(mitmOn bool, patterns []string, host string) string {
 }
 
 func httpsDirect(ctx context.Context, host string) (string, error) {
-	client := &http.Client{
-		Transport: &http.Transport{
-			Proxy:               nil, // 关键：绕开系统代理与本地代理，看真实直连结果
-			TLSHandshakeTimeout: 8 * time.Second,
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-		Timeout: 10 * time.Second,
-	}
-	return doHTTPS(ctx, client, host)
+	// Proxy 为 nil：绕开系统代理与本地代理，看真实直连结果
+	return doHTTPS(ctx, httpsClient(nil), host)
 }
 
 func httpsViaProxy(ctx context.Context, proxyAddr, host string) (string, error) {
@@ -235,9 +226,13 @@ func httpsViaProxy(ctx context.Context, proxyAddr, host string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	client := &http.Client{
+	return doHTTPS(ctx, httpsClient(http.ProxyURL(u)), host)
+}
+
+func httpsClient(proxy func(*http.Request) (*url.URL, error)) *http.Client {
+	return &http.Client{
 		Transport: &http.Transport{
-			Proxy:               http.ProxyURL(u),
+			Proxy:               proxy,
 			TLSHandshakeTimeout: 8 * time.Second,
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -245,7 +240,6 @@ func httpsViaProxy(ctx context.Context, proxyAddr, host string) (string, error) 
 		},
 		Timeout: 10 * time.Second,
 	}
-	return doHTTPS(ctx, client, host)
 }
 
 func doHTTPS(ctx context.Context, client *http.Client, host string) (string, error) {
