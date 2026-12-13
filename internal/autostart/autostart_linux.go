@@ -14,62 +14,23 @@ const (
 	recoverDesktopName = "tongtu-recover.desktop"
 )
 
-// EnableRun 写入 ~/.config/autostart/tongtu.desktop（XDG 登录自启）。
-func EnableRun(cmdLine string) error {
+// EnableRun 由 autostart_unix.go 统一实现，这里提供 XDG 自启钩子。
+
+func runEntry() (string, string, error) {
 	p, err := desktopPath(desktopName)
-	if err != nil {
-		return err
-	}
-	return writeDesktop(p, "Tongtu", cmdLine)
+	return p, "Tongtu", err
 }
 
-// DisableRun 移除 XDG 自启文件（不存在时无操作）。
-func DisableRun() error {
-	p, err := desktopPath(desktopName)
-	if err != nil {
-		return err
-	}
-	return removeIfExists(p)
-}
-
-// RunCommand 读取当前自启 Exec 命令行（未设置返回空串）。
-func RunCommand() (string, error) {
-	p, err := desktopPath(desktopName)
-	if err != nil {
-		return "", err
-	}
-	return readDesktopExec(p)
-}
-
-// SetRunOnce 登记 XDG 登录自愈项（值相同时跳过写入）。
-func SetRunOnce(cmdLine string) error {
+func recoverEntry() (string, string, error) {
 	p, err := desktopPath(recoverDesktopName)
-	if err != nil {
-		return err
-	}
-	if cur, err := readDesktopExec(p); err == nil && cur == cmdLine {
-		return nil
-	}
-	return writeDesktop(p, "Tongtu Recover", cmdLine)
+	return p, "Tongtu Recover", err
 }
 
-// ClearRunOnce 移除 XDG 登录自愈项。
-func ClearRunOnce() error {
-	p, err := desktopPath(recoverDesktopName)
-	if err != nil {
-		return err
-	}
-	return removeIfExists(p)
-}
+func installEntry(path, name, cmdLine string) error { return writeDesktop(path, name, cmdLine) }
 
-// RunOnceCommand 读取登录自愈 Exec 命令行。
-func RunOnceCommand() (string, error) {
-	p, err := desktopPath(recoverDesktopName)
-	if err != nil {
-		return "", err
-	}
-	return readDesktopExec(p)
-}
+func removeEntry(path, _ string) error { return removeIfExists(path) }
+
+func readEntryCmd(path string) (string, error) { return readDesktopExec(path) }
 
 func desktopPath(name string) (string, error) {
 	base := os.Getenv("XDG_CONFIG_HOME")

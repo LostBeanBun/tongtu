@@ -24,72 +24,35 @@ var runLaunchctl = func(args ...string) ([]byte, error) {
 	return exec.Command("launchctl", args...).CombinedOutput()
 }
 
-// EnableRun 写入 ~/Library/LaunchAgents/com.tongtu.agent.plist（登录时自动启动）。
-func EnableRun(cmdLine string) error {
+// EnableRun 由 autostart_unix.go 统一实现，这里提供 LaunchAgent 钩子。
+
+// runEntry 返回开机自启的 plist 路径与 Label。
+func runEntry() (string, string, error) {
 	p, err := plistPath(runPlistName)
-	if err != nil {
-		return err
-	}
-	return writePlist(p, runLabel, splitCmdArgs(cmdLine))
+	return p, runLabel, err
 }
 
-// DisableRun 移除开机自启 LaunchAgent（不存在时无操作）。
-func DisableRun() error {
-	p, err := plistPath(runPlistName)
-	if err != nil {
+// recoverEntry 返回登录自愈的 plist 路径与 Label。
+func recoverEntry() (string, string, error) {
+	p, err := plistPath(recoverPlistName)
+	return p, recoverLabel, err
+}
+
+func installEntry(path, label, cmdLine string) error {
+	return writePlist(path, label, splitCmdArgs(cmdLine))
+}
+
+func removeEntry(path, label string) error {
+	if err := removeIfExists(path); err != nil {
 		return err
 	}
-	if err := removeIfExists(p); err != nil {
-		return err
-	}
-	_, _ = runLaunchctl("bootout", launchDomain(), runLabel)
+	_, _ = runLaunchctl("bootout", launchDomain(), label)
 	return nil
 }
 
-// RunCommand 读取当前开机自启命令（未设置返回空串）。
-func RunCommand() (string, error) {
-	p, err := plistPath(runPlistName)
-	if err != nil {
-		return "", err
-	}
-	return readPlistCmd(p)
-}
-
-// SetRunOnce 登记登录自愈 LaunchAgent（值相同时跳过写入）。
-func SetRunOnce(cmdLine string) error {
-	p, err := plistPath(recoverPlistName)
-	if err != nil {
-		return err
-	}
-	if cur, err := readPlistCmd(p); err == nil && cur == cmdLine {
-		return nil
-	}
-	return writePlist(p, recoverLabel, splitCmdArgs(cmdLine))
-}
-
-// ClearRunOnce 移除登录自愈 LaunchAgent。
-func ClearRunOnce() error {
-	p, err := plistPath(recoverPlistName)
-	if err != nil {
-		return err
-	}
-	if err := removeIfExists(p); err != nil {
-		return err
-	}
-	_, _ = runLaunchctl("bootout", launchDomain(), recoverLabel)
-	return nil
-}
+func readEntryCmd(path string) (string, error) { return readPlistCmd(path) }
 
 func launchDomain() string { return "gui/" + strconv.Itoa(os.Getuid()) }
-
-// RunOnceCommand 读取登录自愈命令。
-func RunOnceCommand() (string, error) {
-	p, err := plistPath(recoverPlistName)
-	if err != nil {
-		return "", err
-	}
-	return readPlistCmd(p)
-}
 
 func plistPath(name string) (string, error) {
 	home, err := os.UserHomeDir()
