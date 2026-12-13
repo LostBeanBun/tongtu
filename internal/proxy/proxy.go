@@ -18,11 +18,12 @@ import (
 )
 
 type Snapshot struct {
-	Requests int64 `json:"requests"`
-	Tunnels  int64 `json:"tunnels"` // 累计 CONNECT 隧道数
-	Active   int64 `json:"active"`  // 当前活跃隧道数
-	BytesIn  int64 `json:"bytes_in"`
-	BytesOut int64 `json:"bytes_out"`
+	Requests int64      `json:"requests"`
+	Tunnels  int64      `json:"tunnels"` // 累计 CONNECT 隧道数
+	Active   int64      `json:"active"`  // 当前活跃隧道数
+	BytesIn  int64      `json:"bytes_in"`
+	BytesOut int64      `json:"bytes_out"`
+	Hosts    []HostStat `json:"hosts,omitempty"` // 按流量排序的前若干主机
 }
 
 type counters struct {
@@ -55,6 +56,7 @@ type Proxy struct {
 	good              map[string]goodEntry
 	allowLoopback     bool
 	warmPort          string
+	hosts             *hostTable
 }
 
 // LookupFunc 解析主机名到 IP 列表（生产实现为 resolver.Resolver.Lookup）。
@@ -77,7 +79,8 @@ func NewWithLookup(rs *rules.Set, lookup LookupFunc, log *slog.Logger) *Proxy {
 			Timeout:   15 * time.Second,
 			KeepAlive: 30 * time.Second,
 		},
-		good: make(map[string]goodEntry),
+		good:  make(map[string]goodEntry),
+		hosts: newHostTable(maxTrackedHosts),
 	}
 	p.ruleSet.Store(rs)
 	p.tr = &http.Transport{
@@ -97,7 +100,7 @@ func NewWithLookup(rs *rules.Set, lookup LookupFunc, log *slog.Logger) *Proxy {
 			pr.Out.Host = pr.Out.URL.Host
 			pr.Out.Header.Del("Proxy-Connection")
 		},
-		Transport:      p.tr,
+		Transport:      &countingTransport{base: p.tr, c: &p.c, hosts: p.hosts},
 		ModifyResponse: stripAltSvc,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			p.log.Debug("HTTP 转发失败", "host", r.Host, "err", err)
@@ -106,6 +109,60 @@ func NewWithLookup(rs *rules.Set, lookup LookupFunc, log *slog.Logger) *Proxy {
 	}
 	return p
 }
+
+// countingTransport 把普通 HTTP 转发的请求/响应体字节也计入流量统计。
+// CONNECT 隧道在字节层面另有 countingConn，两者互不重叠。
+type countingTransport struct {
+	base  http.RoundTripper
+	c     *counters
+	hosts *hostTable
+}
+
+func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	var hs *hostCounters
+	if t.hosts != nil {
+		host := req.URL.Host
+		if host == "" {
+			host = req.Host
+		}
+		hs = t.hosts.get(host)
+	}
+	if req.Body != nil {
+		b := &countingBody{rc: req.Body, n: &t.c.bytesOut}
+		if hs != nil {
+			b.host = &hs.bytesOut // 请求体 = 上传
+		}
+		req.Body = b
+	}
+	resp, err := t.base.RoundTrip(req)
+	if resp != nil && resp.Body != nil {
+		b := &countingBody{rc: resp.Body, n: &t.c.bytesIn}
+		if hs != nil {
+			b.host = &hs.bytesIn // 响应体 = 下载
+		}
+		resp.Body = b
+	}
+	return resp, err
+}
+
+type countingBody struct {
+	rc   io.ReadCloser
+	n    *atomic.Int64
+	host *atomic.Int64
+}
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	n, err := b.rc.Read(p)
+	if n > 0 {
+		b.n.Add(int64(n))
+		if b.host != nil {
+			b.host.Add(int64(n))
+		}
+	}
+	return n, err
+}
+
+func (b *countingBody) Close() error { return b.rc.Close() }
 
 func stripAltSvc(resp *http.Response) error {
 	resp.Header.Del("Alt-Svc")
@@ -122,6 +179,9 @@ func (p *Proxy) SetRules(rs *rules.Set) {
 // ServeHTTP 实现 http.Handler。
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.c.requests.Add(1)
+	if hs := p.hosts.get(requestHost(r)); hs != nil {
+		hs.requests.Add(1)
+	}
 	if r.Method == http.MethodConnect {
 		p.handleConnect(w, r)
 		return
@@ -135,6 +195,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.URL.Host = r.Host
 	}
 	p.rp.ServeHTTP(w, r)
+}
+
+func requestHost(r *http.Request) string {
+	if r.URL != nil && r.URL.Host != "" {
+		return r.URL.Host
+	}
+	return r.Host
 }
 
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
@@ -172,7 +239,12 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		_ = up.Close()
 		return
 	}
-	up = &countingConn{Conn: up, in: &p.c.bytesIn, out: &p.c.bytesOut}
+	cc := &countingConn{Conn: up, in: &p.c.bytesIn, out: &p.c.bytesOut}
+	if hs := p.hosts.get(target); hs != nil {
+		cc.hostIn, cc.hostOut = &hs.bytesIn, &hs.bytesOut
+		hs.tunnels.Add(1)
+	}
+	up = cc
 	p.c.tunnels.Add(1)
 	p.c.active.Add(1)
 	go func() {
@@ -288,18 +360,23 @@ func (p *Proxy) Snapshot() Snapshot {
 		Active:   p.c.active.Load(),
 		BytesIn:  p.c.bytesIn.Load(),
 		BytesOut: p.c.bytesOut.Load(),
+		Hosts:    p.hosts.top(topHostsInSnapshot),
 	}
 }
 
 type countingConn struct {
 	net.Conn
-	in, out *atomic.Int64
+	in, out         *atomic.Int64
+	hostIn, hostOut *atomic.Int64
 }
 
 func (c *countingConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		c.in.Add(int64(n))
+		if c.hostIn != nil {
+			c.hostIn.Add(int64(n))
+		}
 	}
 	return n, err
 }
@@ -308,6 +385,9 @@ func (c *countingConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
 	if n > 0 {
 		c.out.Add(int64(n))
+		if c.hostOut != nil {
+			c.hostOut.Add(int64(n))
+		}
 	}
 	return n, err
 }

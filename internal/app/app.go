@@ -47,6 +47,7 @@ type Status struct {
 	Services        []string          `json:"services"`
 	Proxy           proxy.Snapshot    `json:"proxy"`
 	DNS             []resolver.Health `json:"dns"`
+	DNSStats        resolver.Stats    `json:"dns_stats"`
 	Health          Health            `json:"health"`
 }
 
@@ -574,7 +575,7 @@ func (a *App) SaveConfig() error {
 func (a *App) Status() Status {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	st := Status{Running: a.runningLocked(), SystemProxy: a.sysOn && a.sysProxyHeld(), WantSystemProxy: a.wantSysProxy, MITM: a.mitmCa != nil, MITMNote: a.mitmNote, Services: append([]string(nil), a.svcIDs...), Paused: a.paused.active(), DNS: a.res.Health(), Health: a.health, Proxy: a.px.Snapshot()}
+	st := Status{Running: a.runningLocked(), SystemProxy: a.sysOn && a.sysProxyHeld(), WantSystemProxy: a.wantSysProxy, MITM: a.mitmCa != nil, MITMNote: a.mitmNote, Services: append([]string(nil), a.svcIDs...), Paused: a.paused.active(), DNS: a.res.Health(), DNSStats: a.res.Stats(), Health: a.health, Proxy: a.px.Snapshot()}
 	if a.sysOn && !st.SystemProxy {
 		st.ProxyNote = proxyLossNote(sysLive())
 	}

@@ -11,8 +11,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,18 +34,62 @@ type Health struct {
 	OK        bool      `json:"ok"`
 	LastOK    time.Time `json:"last_ok,omitempty"`
 	LastError string    `json:"last_error,omitempty"`
+	LatencyMs int64     `json:"latency_ms,omitempty"` // 成功请求的平均耗时（EWMA）
+}
+
+// Stats 汇总解析器的缓存、合并与回退计数，供状态诊断使用。
+type Stats struct {
+	CacheHits       int64 `json:"cache_hits"`       // 命中 DNS 缓存
+	CacheMisses     int64 `json:"cache_misses"`     // 未命中缓存、发起解析
+	NegativeHits    int64 `json:"negative_hits"`    // 命中负缓存（近期确认解析失败的域名）
+	Coalesced       int64 `json:"coalesced"`        // 并发解析被合并（直接等待同一次查询）
+	SystemFallbacks int64 `json:"system_fallbacks"` // DoH 不可用/无记录后回退系统 DNS
 }
 
 type endpointState struct {
 	lastOK  time.Time
 	lastTry time.Time
+	latency time.Duration // 成功请求耗时的指数滑动平均（EWMA）
 	err     error
+}
+
+// lookupFlight 是一次进行中的 Lookup，后来的同域名请求直接等待它的结果。
+type lookupFlight struct {
+	done     chan struct{}
+	ips      []net.IP
+	err      error
+	canceled bool // 发起者被取消：等待者应重试，而不是收下取消错误
+}
+
+// allFlight 是一次进行中的 LookupAllUncached。
+type allFlight struct {
+	done     chan struct{}
+	ips      []net.IP
+	canceled bool
+}
+
+type statsCounters struct {
+	cacheHits       atomic.Int64
+	cacheMisses     atomic.Int64
+	negativeHits    atomic.Int64
+	coalesced       atomic.Int64
+	systemFallbacks atomic.Int64
 }
 
 type cacheEntry struct {
 	ips []net.IP
 	exp time.Time
 }
+
+// negativeEntry 记录一次「确认解析失败」的短时负缓存：
+// 只缓存所有 DoH 端点都明确回答无记录、且系统 DNS 也失败的域名，避免瞬时网络问题被放大。
+type negativeEntry struct {
+	err error
+	exp time.Time
+}
+
+// negativeTTL 是负缓存的存活时间。取值保守：域名恢复后最多等这么久就会重新解析。
+const negativeTTL = 10 * time.Second
 
 type dohAnswer struct {
 	Name string `json:"name"`
@@ -66,8 +112,15 @@ type Resolver struct {
 	static map[string][]net.IP
 	mu     sync.Mutex
 	cache  map[string]cacheEntry
+	neg    map[string]negativeEntry
 	order  []string // 端点故障转移顺序
 	state  map[string]endpointState
+
+	flightMu   sync.Mutex
+	lookups    map[string]*lookupFlight // 进行中的 Lookup（按主机名合并）
+	allFlights map[string]*allFlight    // 进行中的 LookupAllUncached
+
+	stats statsCounters
 }
 
 // New 创建 Resolver。
@@ -106,14 +159,17 @@ func New(cfg Config, log *slog.Logger) *Resolver {
 		}
 	}
 	return &Resolver{
-		cfg:    cfg,
-		client: &http.Client{Timeout: cfg.Timeout},
-		log:    log,
-		remote: remote,
-		static: static,
-		cache:  make(map[string]cacheEntry),
-		order:  append([]string(nil), cfg.Endpoints...),
-		state:  make(map[string]endpointState),
+		cfg:        cfg,
+		client:     &http.Client{Timeout: cfg.Timeout},
+		log:        log,
+		remote:     remote,
+		static:     static,
+		cache:      make(map[string]cacheEntry),
+		neg:        make(map[string]negativeEntry),
+		order:      append([]string(nil), cfg.Endpoints...),
+		state:      make(map[string]endpointState),
+		lookups:    make(map[string]*lookupFlight),
+		allFlights: make(map[string]*allFlight),
 	}
 }
 
@@ -148,14 +204,44 @@ func (r *Resolver) mergeRemote(host string, out []net.IP) []net.IP {
 }
 
 // Lookup 查询 host 的地址，带缓存：先查 A（IPv4），端点正常应答但没有 A 记录时
+// 再查 AAAA。并发查询同一域名会合并成一次上游请求。
 func (r *Resolver) Lookup(ctx context.Context, host string) ([]net.IP, error) {
 	host = normalizeHost(host)
 	if host == "" {
 		return nil, fmt.Errorf("空主机名")
 	}
 	if ips, ok := r.fromCache(host); ok {
+		r.stats.cacheHits.Add(1)
 		return ips, nil
 	}
+	if err, ok := r.negativeFromCache(host); ok {
+		r.stats.negativeHits.Add(1)
+		return nil, err
+	}
+	r.stats.cacheMisses.Add(1)
+	for {
+		fl, leader := r.joinLookup(host)
+		if !leader {
+			r.stats.coalesced.Add(1)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-fl.done:
+				if fl.canceled {
+					// 发起者被取消（例如浏览器提前断开），等待者不能跟着失败：
+					// 自己重新发起一次，避免把取消当成解析结果。
+					continue
+				}
+				return cloneIPs(fl.ips), fl.err
+			}
+		}
+		ips, err := r.lookupUncoalesced(ctx, host)
+		r.finishLookup(host, fl, ips, err, ctx.Err() != nil)
+		return ips, err
+	}
+}
+
+func (r *Resolver) lookupUncoalesced(ctx context.Context, host string) ([]net.IP, error) {
 	var errs []string
 	for _, ep := range r.unionOrder() {
 		ips, ttl, err := r.queryBest(ctx, ep, host)
@@ -163,6 +249,10 @@ func (r *Resolver) Lookup(ctx context.Context, host string) ([]net.IP, error) {
 			if isNoRecord(err) {
 				r.markOK(ep)
 				continue
+			}
+			if ctx.Err() != nil {
+				// 调用方取消不是端点故障，不降权、不记错误。
+				return nil, ctx.Err()
 			}
 			r.markFail(ep, err)
 			errs = append(errs, fmt.Sprintf("%s: %v", ep, err))
@@ -172,12 +262,27 @@ func (r *Resolver) Lookup(ctx context.Context, host string) ([]net.IP, error) {
 		r.store(host, ips, ttl)
 		return ips, nil
 	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	r.stats.systemFallbacks.Add(1)
 	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
 	if err != nil {
-		if len(errs) == 0 {
-			return nil, fmt.Errorf("DoH 无该域名记录且系统 DNS 失败: %w", err)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("DoH 解析失败且系统 DNS 失败 (%s): %w", strings.Join(errs, "; "), err)
+		var final error
+		if len(errs) == 0 {
+			final = fmt.Errorf("DoH 无该域名记录且系统 DNS 失败: %w", err)
+		} else {
+			final = fmt.Errorf("DoH 解析失败且系统 DNS 失败 (%s): %w", strings.Join(errs, "; "), err)
+		}
+		if len(errs) == 0 {
+			// 所有端点都明确说“没有记录”，系统 DNS 也认同：这是确定的解析失败，
+			// 短时负缓存可以避免同一无效域名反复打满所有端点。
+			r.storeNegative(host, final)
+		}
+		return nil, final
 	}
 	if len(errs) > 0 {
 		r.log.Warn("DoH 端点全部失败，已回退系统 DNS", "host", host, "errors", errs)
@@ -185,6 +290,36 @@ func (r *Resolver) Lookup(ctx context.Context, host string) ([]net.IP, error) {
 		r.log.Warn("DoH 各端点均无该域名记录，已回退系统 DNS", "host", host)
 	}
 	return ips, nil
+}
+
+func (r *Resolver) joinLookup(host string) (*lookupFlight, bool) {
+	r.flightMu.Lock()
+	defer r.flightMu.Unlock()
+	if fl := r.lookups[host]; fl != nil {
+		return fl, false
+	}
+	fl := &lookupFlight{done: make(chan struct{})}
+	r.lookups[host] = fl
+	return fl, true
+}
+
+func (r *Resolver) finishLookup(host string, fl *lookupFlight, ips []net.IP, err error, canceled bool) {
+	r.flightMu.Lock()
+	if r.lookups[host] == fl {
+		delete(r.lookups, host)
+	}
+	r.flightMu.Unlock()
+	fl.ips, fl.err, fl.canceled = cloneIPs(ips), err, canceled
+	close(fl.done)
+}
+
+func cloneIPs(ips []net.IP) []net.IP {
+	if ips == nil {
+		return nil
+	}
+	out := make([]net.IP, len(ips))
+	copy(out, ips)
+	return out
 }
 
 // LookupPublic 与 Lookup 相同，但只保留公网 IPv4（供预热直连与批量解析使用）。
@@ -222,20 +357,65 @@ func (r *Resolver) LookupAll(ctx context.Context, host string) []net.IP {
 		return nil
 	}
 	if ips, ok := r.fromCache(host); ok && len(ips) > 0 {
+		r.stats.cacheHits.Add(1)
 		return r.mergeRemote(host, ips)
 	}
-	ips := r.LookupAllUncached(ctx, host)
-	if len(ips) > 0 {
-		r.store(host, ips, r.cfg.CacheMin)
-	}
-	return ips
+	r.stats.cacheMisses.Add(1)
+	return r.LookupAllUncached(ctx, host)
 }
 
 const lookupGraceWindow = 2 * time.Second
 
 // LookupAllUncached 并查全部端点并合并去重（忽略缓存，命中缓存时也强制重查）。
 // 用于优选 IP 探测：需要真实可用的候选，而非可能过期的缓存。
+// 并发查询同一域名会合并成一次探测。
 func (r *Resolver) LookupAllUncached(ctx context.Context, host string) []net.IP {
+	host = normalizeHost(host)
+	if host == "" {
+		return nil
+	}
+	for {
+		fl, leader := r.joinAll(host)
+		if !leader {
+			r.stats.coalesced.Add(1)
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-fl.done:
+				if fl.canceled {
+					continue // 发起者被取消：自己重新探测
+				}
+				return cloneIPs(fl.ips)
+			}
+		}
+		ips, canceled := r.lookupAllUncached(ctx, host)
+		r.finishAll(host, fl, ips, canceled)
+		return ips
+	}
+}
+
+func (r *Resolver) joinAll(host string) (*allFlight, bool) {
+	r.flightMu.Lock()
+	defer r.flightMu.Unlock()
+	if fl := r.allFlights[host]; fl != nil {
+		return fl, false
+	}
+	fl := &allFlight{done: make(chan struct{})}
+	r.allFlights[host] = fl
+	return fl, true
+}
+
+func (r *Resolver) finishAll(host string, fl *allFlight, ips []net.IP, canceled bool) {
+	r.flightMu.Lock()
+	if r.allFlights[host] == fl {
+		delete(r.allFlights, host)
+	}
+	r.flightMu.Unlock()
+	fl.ips, fl.canceled = cloneIPs(ips), canceled
+	close(fl.done)
+}
+
+func (r *Resolver) lookupAllUncached(ctx context.Context, host string) ([]net.IP, bool) {
 	type result struct {
 		ep  string
 		ips []net.IP
@@ -328,11 +508,12 @@ loop:
 		go accountLate(pending)
 	}
 	out = r.mergeRemote(host, out)
+	canceled := ctx.Err() != nil
 	if len(out) == 0 {
-		return nil
+		return nil, canceled
 	}
 	r.store(host, out, minTTL)
-	return out
+	return out, canceled
 }
 
 // ResolveSet 并发解析一组主机名，返回 host -> 公网 IP 列表（解析失败的键不出现）。
@@ -372,6 +553,12 @@ func (r *Resolver) Health() []Health {
 	for _, ep := range r.order {
 		st := r.state[ep]
 		h := Health{Endpoint: ep, OK: st.err == nil && !st.lastOK.IsZero(), LastOK: st.lastOK}
+		if st.latency > 0 {
+			h.LatencyMs = int64((st.latency + 500*time.Microsecond) / time.Millisecond)
+			if h.LatencyMs == 0 {
+				h.LatencyMs = 1 // 亚毫秒成功也要能看出端点确实被测过
+			}
+		}
 		if st.err != nil {
 			h.LastError = st.err.Error()
 		}
@@ -380,13 +567,29 @@ func (r *Resolver) Health() []Health {
 	return out
 }
 
+// Stats 返回累计的缓存与回退计数。
+func (r *Resolver) Stats() Stats {
+	return Stats{
+		CacheHits:       r.stats.cacheHits.Load(),
+		CacheMisses:     r.stats.cacheMisses.Load(),
+		NegativeHits:    r.stats.negativeHits.Load(),
+		Coalesced:       r.stats.coalesced.Load(),
+		SystemFallbacks: r.stats.systemFallbacks.Load(),
+	}
+}
+
 // Reset 丢弃与旧网络绑定的解析状态：DNS 缓存、端点故障顺序与故障标记、远程 hosts 缓存。
 func (r *Resolver) Reset() {
 	r.mu.Lock()
 	r.cache = make(map[string]cacheEntry)
+	r.neg = make(map[string]negativeEntry)
 	r.order = append([]string(nil), r.cfg.Endpoints...)
 	r.state = make(map[string]endpointState)
 	r.mu.Unlock()
+	r.flightMu.Lock()
+	r.lookups = make(map[string]*lookupFlight)
+	r.allFlights = make(map[string]*allFlight)
+	r.flightMu.Unlock()
 	if r.remote != nil {
 		r.remote.invalidate()
 	}
@@ -418,10 +621,12 @@ func (r *Resolver) query(ctx context.Context, endpoint, host, qtype string) ([]n
 		return nil, 0, err
 	}
 	req.Header.Set("Accept", "application/dns-json")
+	start := time.Now()
 	resp, err := r.client.Do(req)
 	if err != nil {
 		return nil, 0, err
 	}
+	r.recordLatency(endpoint, time.Since(start))
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, 0, fmt.Errorf("HTTP %d", resp.StatusCode)
@@ -498,6 +703,24 @@ func (r *Resolver) store(host string, ips []net.IP, ttl time.Duration) {
 	copy(cp, ips)
 	r.mu.Lock()
 	r.cache[host] = cacheEntry{ips: cp, exp: time.Now().Add(ttl)}
+	delete(r.neg, host)
+	r.mu.Unlock()
+}
+
+func (r *Resolver) negativeFromCache(host string) (error, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.neg[host]
+	if !ok || !e.exp.After(time.Now()) {
+		delete(r.neg, host)
+		return nil, false
+	}
+	return e.err, true
+}
+
+func (r *Resolver) storeNegative(host string, err error) {
+	r.mu.Lock()
+	r.neg[host] = negativeEntry{err: err, exp: time.Now().Add(negativeTTL)}
 	r.mu.Unlock()
 }
 
@@ -510,7 +733,10 @@ func (r *Resolver) snapshotOrder() []string {
 func (r *Resolver) markFail(endpoint string, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.state[endpoint] = endpointState{err: err, lastTry: time.Now()}
+	st := r.state[endpoint]
+	st.err = err
+	st.lastTry = time.Now()
+	r.state[endpoint] = st
 	for i, v := range r.order {
 		if v == endpoint && i < len(r.order)-1 {
 			copy(r.order[i:], r.order[i+1:])
@@ -523,7 +749,28 @@ func (r *Resolver) markFail(endpoint string, err error) {
 func (r *Resolver) markOK(endpoint string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.state[endpoint] = endpointState{lastOK: time.Now(), lastTry: time.Now()}
+	st := r.state[endpoint]
+	st.lastOK = time.Now()
+	st.lastTry = st.lastOK
+	st.err = nil
+	r.state[endpoint] = st
+}
+
+// recordLatency 用指数滑动平均（新样本占 1/5）记录成功请求的耗时，
+// 供 Health 展示，也用于把更快的端点排到前面。
+func (r *Resolver) recordLatency(endpoint string, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st := r.state[endpoint]
+	if st.latency <= 0 {
+		st.latency = d
+	} else {
+		st.latency = (st.latency*4 + d) / 5
+	}
+	r.state[endpoint] = st
 }
 
 const breakerCooldown = 90 * time.Second
@@ -544,6 +791,19 @@ func (r *Resolver) unionOrder() []string {
 	if len(healthy) == 0 {
 		return all
 	}
+	// 已测出延迟的端点按快慢排序；还没测过的保持配置顺序排在后面，
+	// 这样首次启动仍然按用户写下的优先级探测，之后自动优先更快的端点。
+	sort.SliceStable(healthy, func(i, j int) bool {
+		li, lj := r.state[healthy[i]].latency, r.state[healthy[j]].latency
+		switch {
+		case li == 0:
+			return false
+		case lj == 0:
+			return true
+		default:
+			return li < lj
+		}
+	})
 	return healthy
 }
 

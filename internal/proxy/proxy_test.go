@@ -70,6 +70,48 @@ func TestPlainHTTPForward(t *testing.T) {
 	}
 }
 
+func TestPlainHTTPCountsBodyBytes(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		fmt.Fprintf(w, "got-%s", body)
+	}))
+	defer upstream.Close()
+	p := NewWithLookup(mustRules(t), failLookup(t, "HTTP 转发流量统计"), discardLog())
+	px := httptest.NewServer(p)
+	defer px.Close()
+	pxURL, _ := url.Parse(px.URL)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pxURL)}}
+	resp, err := client.Post(upstream.URL+"/x", "text/plain", strings.NewReader("ping"))
+	must(t, err)
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "got-ping" {
+		t.Fatalf("响应内容错误: %q", body)
+	}
+	snap := p.Snapshot()
+	if snap.BytesOut < 4 {
+		t.Fatalf("普通 HTTP 请求体未计入上传流量: %+v", snap)
+	}
+	if snap.BytesIn < int64(len(body)) {
+		t.Fatalf("普通 HTTP 响应体未计入下载流量: %+v", snap)
+	}
+	host := findHost(t, snap, "127.0.0.1")
+	if host.Requests < 1 || host.BytesOut < 4 || host.BytesIn < int64(len(body)) {
+		t.Fatalf("按主机统计异常: %+v", host)
+	}
+}
+
+func findHost(t *testing.T, snap Snapshot, want string) HostStat {
+	t.Helper()
+	for _, h := range snap.Hosts {
+		if h.Host == want {
+			return h
+		}
+	}
+	t.Fatalf("主机统计里找不到 %q: %+v", want, snap.Hosts)
+	return HostStat{}
+}
+
 func startTLSUpstream(t *testing.T) (port string) {
 	t.Helper()
 	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -142,8 +184,13 @@ func TestConnectWhitelistUsesInjectedLookup(t *testing.T) {
 	if *calls != 1 {
 		t.Fatalf("期望调用解析 1 次，实际 %d 次", *calls)
 	}
-	if snap := p.Snapshot(); snap.Tunnels != 1 || snap.BytesIn == 0 || snap.BytesOut == 0 {
+	snap := p.Snapshot()
+	if snap.Tunnels != 1 || snap.BytesIn == 0 || snap.BytesOut == 0 {
 		t.Fatalf("隧道统计异常: %+v", snap)
+	}
+	host := findHost(t, snap, "steamcommunity.com")
+	if host.Tunnels != 1 || host.BytesIn == 0 || host.BytesOut == 0 {
+		t.Fatalf("按主机统计异常: %+v", host)
 	}
 }
 

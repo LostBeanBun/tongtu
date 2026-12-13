@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -453,6 +454,231 @@ func TestRemoteHostsInvalidateRefetches(t *testing.T) {
 	waitRemoteIPs(t, rh, "github.com")
 	if got := hits.Load(); got < 2 {
 		t.Fatalf("invalidate 后应重新抓取，实际只请求 %d 次", got)
+	}
+}
+
+func TestConcurrentLookupCoalesced(t *testing.T) {
+	release := make(chan struct{})
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		<-release
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Status": 0,
+			"Answer": []map[string]any{{"name": r.URL.Query().Get("name"), "type": 1, "TTL": 120, "data": "1.2.3.4"}},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	r := newTestResolver(srv.URL)
+
+	start := make(chan struct{})
+	errs := make(chan error, 8)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			ips, err := r.Lookup(context.Background(), "github.com")
+			if err != nil {
+				errs <- err
+				return
+			}
+			if len(ips) != 1 || ips[0].String() != "1.2.3.4" {
+				errs <- fmt.Errorf("并发解析结果异常: %v", ips)
+			}
+		}()
+	}
+	close(start)
+	deadline := time.Now().Add(2 * time.Second)
+	for hits.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // 让其余 goroutine 加入同一次查询
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("同域名并发解析应合并为 1 次上游请求，实际 %d 次", n)
+	}
+	if got := r.Stats().Coalesced; got == 0 {
+		t.Error("Stats.Coalesced 应记录被合并的并发查询")
+	}
+}
+
+func TestConcurrentLookupAllCoalesced(t *testing.T) {
+	release := make(chan struct{})
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		<-release
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Status": 0,
+			"Answer": []map[string]any{{"name": r.URL.Query().Get("name"), "type": 1, "TTL": 120, "data": "5.6.7.8"}},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	r := newTestResolver(srv.URL)
+
+	start := make(chan struct{})
+	errs := make(chan error, 8)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			ips := r.LookupAllUncached(context.Background(), "steamcommunity.com")
+			if len(ips) != 1 || ips[0].String() != "5.6.7.8" {
+				errs <- fmt.Errorf("并发优选结果异常: %v", ips)
+			}
+		}()
+	}
+	close(start)
+	deadline := time.Now().Add(2 * time.Second)
+	for hits.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("同域名并发优选应合并为 1 次探测，实际 %d 次", n)
+	}
+}
+
+func TestCanceledLookupKeepsEndpointHealthy(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+	r := newTestResolver(srv.URL)
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if _, err := r.Lookup(ctx, "github.com"); err == nil {
+		t.Fatal("调用方取消后应返回错误")
+	}
+	for _, h := range r.Health() {
+		if h.LastError != "" {
+			t.Fatalf("调用方取消不应把端点记成故障: %+v", h)
+		}
+	}
+	if order := r.unionOrder(); len(order) == 0 || order[0] != srv.URL {
+		t.Fatalf("取消后端点应仍在可用顺序里: %v", order)
+	}
+}
+
+func TestLatencyOrderingPrefersFastEndpoint(t *testing.T) {
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(120 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Status": 0,
+			"Answer": []map[string]any{{"name": r.URL.Query().Get("name"), "type": 1, "TTL": 120, "data": "4.4.4.4"}},
+		})
+	}))
+	t.Cleanup(slow.Close)
+	fast, _ := fakeDoH(t, "8.8.8.8")
+	r := newTestResolver(slow.URL, fast.URL)
+	if ips := r.LookupAllUncached(context.Background(), "example.com"); len(ips) == 0 {
+		t.Fatal("应至少拿到一个端点的结果")
+	}
+	order := r.unionOrder()
+	if len(order) != 2 || order[0] != fast.URL {
+		t.Fatalf("测出延迟后应优先更快的端点，实际顺序 %v", order)
+	}
+	var fastMs int64
+	for _, h := range r.Health() {
+		if h.Endpoint == fast.URL {
+			fastMs = h.LatencyMs
+		}
+	}
+	if fastMs == 0 {
+		t.Fatal("健康状态应带出端点的平均延迟")
+	}
+}
+
+func TestStatsCountCacheAndSystemFallback(t *testing.T) {
+	good, _ := fakeDoH(t, "1.2.3.4")
+	r := newTestResolver(good.URL)
+	ctx := context.Background()
+	if _, err := r.Lookup(ctx, "github.com"); err != nil {
+		t.Fatalf("首次 Lookup: %v", err)
+	}
+	if _, err := r.Lookup(ctx, "github.com"); err != nil {
+		t.Fatalf("二次 Lookup: %v", err)
+	}
+	if s := r.Stats(); s.CacheMisses != 1 || s.CacheHits != 1 {
+		t.Fatalf("缓存计数异常: %+v", s)
+	}
+
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusBadGateway)
+	}))
+	t.Cleanup(bad.Close)
+	r2 := newTestResolver(bad.URL)
+	if _, err := r2.Lookup(ctx, "localhost"); err != nil {
+		t.Fatalf("DoH 失败时应回退系统解析: %v", err)
+	}
+	if s := r2.Stats(); s.SystemFallbacks != 1 {
+		t.Fatalf("应记录一次系统 DNS 回退，实际 %+v", s)
+	}
+}
+
+func TestNegativeCacheShortCircuitsConfirmedFailures(t *testing.T) {
+	srv, hits := fakeDoHTyped(t, 3, nil, nil) // NXDOMAIN
+	r := newTestResolver(srv.URL)
+	ctx := context.Background()
+	if _, err := r.Lookup(ctx, "no-such-host.invalid"); err == nil {
+		t.Fatal("不存在的域名应解析失败")
+	}
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("首次解析应访问一次端点，实际 %d", n)
+	}
+	if _, err := r.Lookup(ctx, "no-such-host.invalid"); err == nil {
+		t.Fatal("负缓存命中时应返回同样的失败")
+	}
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("负缓存命中后不应再访问端点，实际 %d 次", n)
+	}
+	if s := r.Stats(); s.NegativeHits != 1 {
+		t.Fatalf("应记录一次负缓存命中，实际 %+v", s)
+	}
+	r.Reset()
+	if _, err := r.Lookup(ctx, "no-such-host.invalid"); err == nil {
+		t.Fatal("Reset 后仍应返回失败")
+	}
+	if n := hits.Load(); n != 2 {
+		t.Fatalf("Reset 后应重新解析（负缓存应被清空），实际 %d 次", n)
+	}
+}
+
+func TestTransportFailureIsNotNegativelyCached(t *testing.T) {
+	var hits atomic.Int64
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "boom", http.StatusBadGateway)
+	}))
+	t.Cleanup(bad.Close)
+	r := newTestResolver(bad.URL)
+	ctx := context.Background()
+	if _, err := r.Lookup(ctx, "no-such-host.invalid"); err == nil {
+		t.Fatal("端点失败且系统解析失败时应返回错误")
+	}
+	if _, err := r.Lookup(ctx, "no-such-host.invalid"); err == nil {
+		t.Fatal("第二次仍应返回错误")
+	}
+	if n := hits.Load(); n != 2 {
+		t.Fatalf("端点传输失败属于临时故障，不应负缓存（期望重试 2 次，实际 %d 次）", n)
+	}
+	if s := r.Stats(); s.NegativeHits != 0 {
+		t.Fatalf("临时故障不应产生负缓存命中: %+v", s)
 	}
 }
 

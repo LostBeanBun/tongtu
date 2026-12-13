@@ -347,8 +347,19 @@ func printStatus(st *app.Status) {
 	if !st.MITM && st.MITMNote != "" {
 		mitmTag += "（" + st.MITMNote + "）"
 	}
-	fmt.Printf("\n系统代理: %s\n无SNI反代: %s\n服务组:   %v\n流量:     请求 %d | 隧道 %d (活跃 %d) | 上传 %s 下载 %s\nDNS 端点:\n",
+	fmt.Printf("\n系统代理: %s\n无SNI反代: %s\n服务组:   %v\n流量:     请求 %d | 隧道 %d (活跃 %d) | 上传 %s 下载 %s\n",
 		sysTag, mitmTag, st.Services, st.Proxy.Requests, st.Proxy.Tunnels, st.Proxy.Active, units.Bytes(st.Proxy.BytesOut), units.Bytes(st.Proxy.BytesIn))
+	if len(st.Proxy.Hosts) > 0 {
+		fmt.Println("流量 Top:")
+		for i, h := range st.Proxy.Hosts {
+			if i >= 5 {
+				break
+			}
+			fmt.Printf("  %-36s 请求 %d · 隧道 %d · ↓%s ↑%s\n",
+				h.Host, h.Requests, h.Tunnels, units.Bytes(h.BytesIn), units.Bytes(h.BytesOut))
+		}
+	}
+	fmt.Println("DNS 端点:")
 	for _, h := range st.DNS {
 		tag, extra := "[ok]  ", ""
 		switch {
@@ -356,12 +367,19 @@ func printStatus(st *app.Status) {
 			if !h.LastOK.IsZero() {
 				extra = " 上次成功 " + h.LastOK.Format("15:04:05")
 			}
+			if h.LatencyMs > 0 {
+				extra += fmt.Sprintf(" · 平均 %dms", h.LatencyMs)
+			}
 		case h.LastError == "" && h.LastOK.IsZero():
 			tag, extra = "[待测]", "（本次启动尚未使用）"
 		default:
 			tag, extra = "[fail]", " "+h.LastError
 		}
 		fmt.Printf("  %s %s%s\n", tag, h.Endpoint, extra)
+	}
+	if s := st.DNSStats; s.CacheHits+s.CacheMisses+s.NegativeHits+s.Coalesced+s.SystemFallbacks > 0 {
+		fmt.Printf("DNS 统计: 缓存命中 %d · 未命中 %d · 负缓存命中 %d · 并发合并 %d · 回退系统解析 %d\n",
+			s.CacheHits, s.CacheMisses, s.NegativeHits, s.Coalesced, s.SystemFallbacks)
 	}
 }
 

@@ -276,6 +276,44 @@ func TestMITMForwardsRequestTransparently(t *testing.T) {
 	}
 }
 
+func TestMITMByteCountsFollowUploadDownloadDirection(t *testing.T) {
+	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		fmt.Fprint(w, "ok")
+	}))
+	defer up.Close()
+	u, err := url.Parse(up.URL)
+	must(t, err)
+	p, _ := newMITMTestProxy(t, "steamcommunity.com")
+	px := httptest.NewServer(p)
+	defer px.Close()
+	tc := connectMITMConn(t, px.Listener.Addr().String(),
+		net.JoinHostPort("steamcommunity.com", u.Port()),
+		&tls.Config{ServerName: "steamcommunity.com", InsecureSkipVerify: true})
+
+	payload := strings.Repeat("u", 4096)
+	req := fmt.Sprintf("POST /upload HTTP/1.1\r\nHost: steamcommunity.com\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		len(payload), payload)
+	resp := readMITMResponse(t, tc, req)
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "ok" {
+		t.Fatalf("响应内容错误: %q", body)
+	}
+
+	snap := p.Snapshot()
+	if snap.BytesOut < int64(len(payload)) {
+		t.Fatalf("上传字节应计入 bytes_out，实际 %+v（上传体 %d 字节）", snap, len(payload))
+	}
+	if snap.BytesOut <= snap.BytesIn {
+		t.Fatalf("4KB 上传应明显大于小响应下载：in=%d out=%d", snap.BytesIn, snap.BytesOut)
+	}
+	host := findHost(t, snap, "steamcommunity.com")
+	if host.BytesOut < int64(len(payload)) || host.BytesOut <= host.BytesIn {
+		t.Fatalf("反代按主机统计的方向不对: %+v", host)
+	}
+}
+
 func TestMITMUpstreamFailureReturnsBadGateway(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	must(t, err)

@@ -133,21 +133,31 @@ func (p *Proxy) handleMITMConnect(w http.ResponseWriter, r *http.Request, target
 	if port == "" {
 		port = "443"
 	}
+	host := stripPort(target)
+	hs := p.hosts.get(host)
 	p.c.tunnels.Add(1)
+	if hs != nil {
+		hs.tunnels.Add(1)
+	}
 	p.c.active.Add(1)
 	go func() {
 		defer p.c.active.Add(-1)
-		p.serveMITMStream(client, br.Reader, port)
+		p.serveMITMStream(client, br.Reader, port, hs)
 	}()
 }
 
-func (p *Proxy) serveMITMStream(client net.Conn, br *bufio.Reader, defaultPort string) {
+func (p *Proxy) serveMITMStream(client net.Conn, br *bufio.Reader, defaultPort string, hs *hostCounters) {
 	defer client.Close()
 	var reader io.Reader = client
 	if br != nil && br.Buffered() > 0 {
 		reader = io.MultiReader(br, client)
 	}
-	counted := &countingConn{Conn: &bufConn{Conn: client, r: reader}, in: &p.c.bytesIn, out: &p.c.bytesOut}
+	// 客户端连接上的方向与隧道相反：Read 是上传（bytesOut），Write 是下载（bytesIn）。
+	// 统一成「bytes_in = 下载、bytes_out = 上传」，与 CONNECT 隧道和界面 ↓/↑ 保持一致。
+	counted := &countingConn{Conn: &bufConn{Conn: client, r: reader}, in: &p.c.bytesOut, out: &p.c.bytesIn}
+	if hs != nil {
+		counted.hostIn, counted.hostOut = &hs.bytesOut, &hs.bytesIn
+	}
 	tlsConn := tls.Server(counted, p.tlsServerConfig())
 	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
 	if err := tlsConn.Handshake(); err != nil {

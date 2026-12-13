@@ -161,8 +161,10 @@ github.com            140.82.112.3 +3      2009ms  249ms    HTTP 200   HTTP 200 
 | `tongtu`（不带参数） | **等同 `tongtu start`**——双击 exe 就是这个效果 |
 | `tongtu start` | 启动服务（默认只接管系统代理；反代需先打开，见场景 A / B） |
 | `tongtu stop` | 停止服务并还原系统代理（未运行时也会清理残留） |
-| `tongtu status` | 查看运行状态；`--json` 输出原始 JSON |
+| `tongtu status` | 查看运行状态（含 DNS 统计、按主机流量 Top）；`--json` 输出原始 JSON |
 | `tongtu test [域名...]` | 测试解析与连通性；不带参数则测内置清单 |
+| `tongtu config path` | 打印配置文件路径 |
+| `tongtu config check` | 检查配置文件（不启动服务）；`--json` 输出机器可读结果 |
 | `tongtu cert install` | 生成（如不存在）并安装本地根证书 |
 | `tongtu cert status` | 查看证书状态 |
 | `tongtu cert uninstall` | 移除本地根证书（幂等） |
@@ -287,6 +289,19 @@ custom:                        # 你自己的站点：改完保存即生效（�
 
 > 日志**默认就落盘**（`tongtu.log`，约 5 MB 一轮、保留 3 份），排查问题时不用先改配置；想关掉文件日志就设成 `off`。
 > Windows 窗口里能看到滚动日志；macOS 面板不显示日志，直接看这个文件即可。
+
+### 检查配置
+
+不确定改得对不对时，不用启动服务也能先检查：
+
+```bash
+tongtu config path             # 配置文件在哪
+tongtu config check            # 解析并检查字段，通过时退出码为 0
+tongtu config check --json     # 给脚本用的机器可读结果
+```
+
+`check` 会逐条检查监听 / 控制端口格式（控制端口必须是回环地址）、服务组是否存在、DoH 端点 URL、
+日志级别、`dns.static_hosts` 里的 IP、以及自定义 / 反代域名写法；发现问题会列出原因并以非 0 退出。
 
 ### 常见调整
 
@@ -447,6 +462,18 @@ Firefox 需按 §7 手动导入。
 **Q：我打开了「无 SNI 反代」，`tongtu status` 却显示「关（缺根证书…）」？**
 本机还没安装根证书，而且**开机自启等非交互启动不会弹窗询问**。执行一次 `tongtu cert install`，
 重启通途即可；Firefox 需按 §7 手动导入。
+
+**Q：`tongtu status` 里的「DNS 统计」和端点后的「平均 xxms」怎么看？**
+`缓存命中 / 未命中` 反映解析结果复用情况；`负缓存命中` 表示近期已确认解析失败的域名被快速短路
+（只缓存 10 秒，端点临时故障不会进入负缓存）；`并发合并` 表示同一域名同时发起的多次解析被合并成了一次上游查询；
+`回退系统解析` 偶发出现是正常的（DoH 无记录或全部不可达时兜底），持续增长才说明 DoH 端点在出问题。
+端点行尾的「平均 xxms」是该端点最近成功请求的耗时，越小的端点越优先被使用；
+数字只是趋势参考，首次启动还没测过的端点会按 `config.yaml` 里的顺序排列。
+
+**Q：`tongtu status` 里的「流量 Top」怎么用？**
+按目标主机（不含端口）聚合本次运行的请求数、CONNECT 隧道数与上下行字节，用来快速看出哪个站点在跑流量、
+哪个域名被反复重试；`status --json` 的 `proxy.hosts` 是同一份数据（最多 10 条，CLI 默认打印前 5 条）。
+统计只保存在内存里，退出后清零。
 
 **Q：默认会安装根证书、改写系统文件吗？**
 不会。默认只接管系统代理（`system_proxy: true`、`mitm.enabled: false`），
