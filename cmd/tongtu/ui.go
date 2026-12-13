@@ -13,6 +13,7 @@ import (
 	"tongtu/internal/control"
 	"tongtu/internal/resolver"
 	"tongtu/internal/selfcheck"
+	"tongtu/internal/units"
 	"unicode"
 )
 
@@ -121,6 +122,21 @@ func (s windowStatus) key() string {
 }
 
 const selfCheckTimeout = 3 * time.Minute
+
+// statusSummaryLine 生成一行能塞进小面板的摘要：服务组 · 隧道 · 流量 · 运行时长。
+// 完整信息仍在托盘提示和日志里，面板只留扫一眼就够的部分。
+func statusSummaryLine(st windowStatus) string {
+	parts := make([]string, 0, 4)
+	if len(st.Services) > 0 {
+		parts = append(parts, strings.Join(st.Services, "、"))
+	}
+	parts = append(parts, fmt.Sprintf("%d 隧道", st.ActiveTunnels),
+		fmt.Sprintf("↓%s ↑%s", units.Bytes(st.BytesIn), units.Bytes(st.BytesOut)))
+	if st.UptimeSec >= 60 {
+		parts = append(parts, units.Uptime(st.UptimeSec))
+	}
+	return strings.Join(parts, " · ")
+}
 
 func runSelfCheck(ctx context.Context, a *app.App, cfg *config.Config) []selfcheck.Row {
 	st := a.Status()

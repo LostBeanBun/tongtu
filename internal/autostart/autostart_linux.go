@@ -14,21 +14,6 @@ const (
 	recoverDesktopName = "tongtu-recover.desktop"
 )
 
-// Info 描述当前的开机自启配置。
-type Info struct {
-	RunCmd string `json:"run_cmd"`
-}
-
-// CommandLine 生成自启命令行："<exe>" start --hidden。
-func CommandLine(exe string) string {
-	return `"` + exe + `" start --hidden`
-}
-
-// RecoverCommand 生成「断电自愈」命令行："<exe>" __recover。
-func RecoverCommand(exe string) string {
-	return `"` + exe + `" __recover`
-}
-
 // EnableRun 写入 ~/.config/autostart/tongtu.desktop（XDG 登录自启）。
 func EnableRun(cmdLine string) error {
 	p, err := desktopPath(desktopName)
@@ -54,15 +39,6 @@ func RunCommand() (string, error) {
 		return "", err
 	}
 	return readDesktopExec(p)
-}
-
-// Query 读取当前开机自启配置。
-func Query() (Info, error) {
-	rc, err := RunCommand()
-	if err != nil {
-		return Info{}, err
-	}
-	return Info{RunCmd: rc}, nil
 }
 
 // SetRunOnce 登记 XDG 登录自愈项（值相同时跳过写入）。

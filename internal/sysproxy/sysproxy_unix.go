@@ -3,7 +3,6 @@
 package sysproxy
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -14,56 +13,11 @@ import (
 	"tongtu/internal/config"
 )
 
-// ErrUnsupported 表示当前环境不支持系统代理接管。
-var ErrUnsupported = errors.New("当前环境不支持系统代理接管")
-
-// ErrStateCorrupt 表示代理状态文件损坏。
-var ErrStateCorrupt = errors.New("系统代理状态文件已损坏")
-
-// ErrHeldByPeer 表示系统代理正被另一个仍在运行的通途实例持有。
-var ErrHeldByPeer = errors.New("系统代理正被另一个仍在运行的通途实例持有")
-
-// Values 保存系统代理状态快照（字段形状与 Windows 版一致，Extra 保存平台明细）。
-type Values struct {
-	ProxyEnable   *uint           `json:"proxy_enable,omitempty"`
-	ProxyServer   *string         `json:"proxy_server,omitempty"`
-	ProxyOverride *string         `json:"proxy_override,omitempty"`
-	Extra         json.RawMessage `json:"extra,omitempty"`
-}
-
-// Outcome 说明 Disable 实际做了什么。
-type Outcome int
-
-const (
-	Restored Outcome = iota
-	NotHeld
-	DisabledDeadProxy
-)
-
-type stateFile struct {
-	Saved   Values    `json:"saved"`
-	Addr    string    `json:"addr"`
-	SavedAt time.Time `json:"saved_at"`
-}
-
 var opMu sync.Mutex
 
 // StatePath 返回崩溃恢复状态文件路径。
 func StatePath() string {
 	return filepath.Join(config.Dir(), "sysproxy.json")
-}
-
-// SavedAddr 返回状态文件里记录的接管地址。
-func SavedAddr() (string, bool) {
-	data, err := os.ReadFile(StatePath())
-	if err != nil {
-		return "", false
-	}
-	var sf stateFile
-	if err := json.Unmarshal(data, &sf); err != nil || sf.Addr == "" {
-		return "", false
-	}
-	return sf.Addr, true
 }
 
 // Active 报告当前是否存在未清理的代理接管状态文件。
@@ -216,49 +170,3 @@ func heldIn(v *Values, addr string) bool {
 	}
 	return *v.ProxyServer == addr
 }
-
-func peerHoldsSystemProxy(live *Values, st *stateFile, myAddr string, listening func(string) bool) bool {
-	if st == nil || st.Addr == "" || st.Addr == myAddr {
-		return false
-	}
-	return heldIn(live, st.Addr) && listening(st.Addr)
-}
-
-func addrListening(addr string) bool {
-	c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	_ = c.Close()
-	return true
-}
-
-func readState(path string) (*stateFile, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var sf stateFile
-	if err := json.Unmarshal(data, &sf); err != nil || sf.Addr == "" {
-		return nil, ErrStateCorrupt
-	}
-	return &sf, nil
-}
-
-func writeState(path string, sf stateFile) error {
-	data, err := json.Marshal(sf)
-	if err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-func ptr[T any](v T) *T { return &v }

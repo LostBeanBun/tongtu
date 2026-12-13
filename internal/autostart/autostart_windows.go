@@ -9,22 +9,11 @@ import (
 )
 
 const (
-	runKeyPath        = `Software\Microsoft\Windows\CurrentVersion\Run`
-	runOnceKeyPath    = `Software\Microsoft\Windows\CurrentVersion\RunOnce`
-	runValue          = "Tongtu"
-	runOnceValue      = "TongtuRecover"
-	recoverSubcommand = "__recover"
+	runKeyPath     = `Software\Microsoft\Windows\CurrentVersion\Run`
+	runOnceKeyPath = `Software\Microsoft\Windows\CurrentVersion\RunOnce`
+	runValue       = "Tongtu"
+	runOnceValue   = "TongtuRecover"
 )
-
-// Info 描述当前的开机自启配置。
-type Info struct {
-	RunCmd string `json:"run_cmd"` // HKCU Run 中的命令行（空=未设置）
-}
-
-// CommandLine 生成自启命令行："<exe>" start --hidden。
-func CommandLine(exe string) string {
-	return `"` + exe + `" start --hidden`
-}
 
 // EnableRun 写入 HKCU Run 自启项（无需管理员）。
 func EnableRun(cmdLine string) error {
@@ -39,11 +28,6 @@ func DisableRun() error {
 // RunCommand 读取 HKCU Run 自启项（不存在返回空串）。
 func RunCommand() (string, error) {
 	return readRunValue(runKeyPath, runValue)
-}
-
-// RecoverCommand 生成「断电自愈」命令行："<exe>" __recover。
-func RecoverCommand(exe string) string {
-	return `"` + exe + `" ` + recoverSubcommand
 }
 
 // SetRunOnce 登记 RunOnce 自愈项（值已经相同就不写）。
@@ -105,15 +89,4 @@ func deleteRunValue(keyPath, name string) error {
 		return err
 	}
 	return nil
-}
-
-// Query 读取当前开机自启配置。
-func Query() (Info, error) {
-	var info Info
-	rc, err := RunCommand()
-	if err != nil {
-		return info, err
-	}
-	info.RunCmd = rc
-	return info, nil
 }

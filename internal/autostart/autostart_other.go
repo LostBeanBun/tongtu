@@ -7,14 +7,6 @@ import "errors"
 
 var errUnsupported = errors.New("开机自启仅支持 Windows")
 
-// Info 描述当前的开机自启配置。
-type Info struct {
-	RunCmd string `json:"run_cmd"`
-}
-
-// CommandLine 生成自启命令行。
-func CommandLine(exe string) string { return exe + " start --hidden" }
-
 // EnableRun 在非 Windows 平台返回不支持。
 func EnableRun(string) error { return errUnsupported }
 
@@ -23,12 +15,6 @@ func DisableRun() error { return nil }
 
 // RunCommand 在非 Windows 平台返回空。
 func RunCommand() (string, error) { return "", nil }
-
-// Query 在非 Windows 平台返回空配置。
-func Query() (Info, error) { return Info{}, nil }
-
-// RecoverCommand 在非 Windows 平台也生成同样的命令行（便于测试与诊断）。
-func RecoverCommand(exe string) string { return `"` + exe + `" __recover` }
 
 // SetRunOnce 在非 Windows 平台返回不支持。
 func SetRunOnce(string) error { return errUnsupported }

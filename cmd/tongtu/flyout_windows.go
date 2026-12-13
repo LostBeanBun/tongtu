@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"runtime"
 	"slices"
@@ -16,8 +15,6 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
-
-	"tongtu/internal/units"
 )
 
 // Windows 11 系统托盘快捷面板：左键或右键点击托盘图标时在任务栏上方弹出，
@@ -465,7 +462,7 @@ func (f *flyoutWindow) paint(hwnd windows.Handle) {
 	}
 	texts = append(texts,
 		textCmd{2, pal.muted, stateTxt, rectT{sc(30), sc(40), cr.Right - sc(16), sc(56)}, dtLeft | dtVCenter | dtSingleLine | dtEndEllipsis},
-		textCmd{2, pal.muted, flyoutDetail(st), rectT{sc(16), sc(56), cr.Right - sc(16), sc(73)}, dtLeft | dtVCenter | dtSingleLine | dtEndEllipsis},
+		textCmd{2, pal.muted, statusSummaryLine(st), rectT{sc(16), sc(56), cr.Right - sc(16), sc(73)}, dtLeft | dtVCenter | dtSingleLine | dtEndEllipsis},
 	)
 
 	// 卡片 1：核心模式（系统代理、无 SNI 反代）
@@ -540,19 +537,6 @@ func (f *flyoutWindow) paint(hwnd windows.Handle) {
 	f.mu.Unlock()
 
 	g32("BitBlt").Call(hdc, 0, 0, uintptr(w), uintptr(h), memDC, 0, 0, 0x00CC0020) // SRCCOPY
-}
-
-func flyoutDetail(st windowStatus) string {
-	parts := make([]string, 0, 4)
-	if len(st.Services) > 0 {
-		parts = append(parts, strings.Join(st.Services, "、"))
-	}
-	parts = append(parts, fmt.Sprintf("%d 隧道", st.ActiveTunnels),
-		fmt.Sprintf("↓%s ↑%s", units.Bytes(st.BytesIn), units.Bytes(st.BytesOut)))
-	if st.UptimeSec >= 60 {
-		parts = append(parts, units.Uptime(st.UptimeSec))
-	}
-	return strings.Join(parts, " · ")
 }
 
 func makeFlyoutFont(pt, weight int32, dpi uint32) uintptr {

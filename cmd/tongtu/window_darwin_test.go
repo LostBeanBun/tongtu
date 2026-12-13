@@ -197,7 +197,7 @@ func TestDarwinDetailStaysShort(t *testing.T) {
 		UptimeSec:     90,
 		Detail:        []string{"这一段较长的人话不该出现在面板里"},
 	}
-	got := darwinDetail(st)
+	got := statusSummaryLine(st)
 	if strings.Contains(got, "这一段") {
 		t.Fatalf("面板摘要不该复用 Windows 的长文本: %q", got)
 	}

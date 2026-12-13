@@ -4,7 +4,6 @@
 package sysproxy
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"golang.org/x/sys/windows"
@@ -20,19 +19,6 @@ import (
 var requiredBypass = []string{"localhost", "127.0.0.1", "::1", "<local>"}
 
 const regPath = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
-
-// Values 保存系统代理相关的注册表原值（指针区分“不存在”与“零值”）。
-type Values struct {
-	ProxyEnable   *uint   `json:"proxy_enable,omitempty"`
-	ProxyServer   *string `json:"proxy_server,omitempty"`
-	ProxyOverride *string `json:"proxy_override,omitempty"`
-}
-
-type stateFile struct {
-	Saved   Values    `json:"saved"`
-	Addr    string    `json:"addr"`
-	SavedAt time.Time `json:"saved_at"`
-}
 
 var wininet = windows.NewLazySystemDLL("wininet.dll")
 
@@ -51,19 +37,6 @@ func StatePath() string {
 		base = "."
 	}
 	return filepath.Join(base, "tongtu", "sysproxy.json")
-}
-
-// SavedAddr 返回状态文件里记录的接管地址（上一轮 Enable 写入的代理地址）。
-func SavedAddr() (string, bool) {
-	data, err := os.ReadFile(StatePath())
-	if err != nil {
-		return "", false
-	}
-	var sf stateFile
-	if err := json.Unmarshal(data, &sf); err != nil || sf.Addr == "" {
-		return "", false
-	}
-	return sf.Addr, true
 }
 
 func readValues() (*Values, error) {
@@ -117,22 +90,6 @@ func apply(v *Values) error {
 	return nil
 }
 
-func writeState(path string, sf stateFile) error {
-	data, err := json.Marshal(sf)
-	if err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
 // Enable 将系统代理指向 addr，保存原值（同时落盘以便崩溃后恢复）。
 func Enable(addr string) (*Values, error) {
 	opMu.Lock()
@@ -166,22 +123,6 @@ func Enable(addr string) (*Values, error) {
 	}
 	return prev, nil
 }
-
-// Outcome 说明 Disable 实际做了什么，调用方据此决定日志与提示。
-type Outcome int
-
-const (
-	Restored Outcome = iota
-	NotHeld
-	DisabledDeadProxy
-)
-
-// ErrStateCorrupt 表示代理状态文件存在但内容无法解析——多半是断电 / 强杀正好落在写入途中。
-// 此时原值已经找不回来，只能做「至少别让网络瘫着」的兜底（见 disableCorruptState）。
-var ErrStateCorrupt = errors.New("系统代理状态文件已损坏")
-
-// ErrHeldByPeer 表示系统代理此刻正被另一个仍活着的通途实例持有：本轮不接管。
-var ErrHeldByPeer = errors.New("系统代理正被另一个仍在运行的通途实例持有")
 
 // Disable 恢复系统代理。
 func Disable(saved *Values, heldAddr string) (Outcome, error) {
@@ -285,18 +226,6 @@ func deadLocalProxy(v *Values) bool {
 	return true
 }
 
-func readState(path string) (*stateFile, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var st stateFile
-	if err := json.Unmarshal(data, &st); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrStateCorrupt, err)
-	}
-	return &st, nil
-}
-
 // Retarget 在代理监听地址变化时，把系统代理从旧地址改到 addr。
 func Retarget(addr string) (bool, error) {
 	opMu.Lock()
@@ -367,32 +296,6 @@ func heldIn(v *Values, addr string) bool {
 		v.ProxyServer != nil && *v.ProxyServer == addr
 }
 
-func peerHoldsSystemProxy(live *Values, st *stateFile, selfAddr string, listening func(string) bool) bool {
-	return st != nil && st.Addr != "" && st.Addr != selfAddr &&
-		heldIn(live, st.Addr) && listening(st.Addr)
-}
-
-func addrListening(addr string) bool {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil || port == "" {
-		return false
-	}
-	switch strings.ToLower(host) {
-	case "localhost", "::1":
-	default:
-		ip := net.ParseIP(host)
-		if ip == nil || !ip.IsLoopback() {
-			return false
-		}
-	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 300*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
-}
-
 // Active 报告是否存在待恢复的代理状态文件。
 func Active() bool {
 	_, err := os.Stat(StatePath())
@@ -427,5 +330,3 @@ func splitBypass(s string) []string {
 	}
 	return out
 }
-
-func ptr[T any](v T) *T { return &v }

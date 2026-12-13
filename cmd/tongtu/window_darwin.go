@@ -16,13 +16,11 @@ import "C"
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
-	"tongtu/internal/units"
 	"unsafe"
 )
 
@@ -92,7 +90,7 @@ func trayLeftClick() error {
 // setWindowStatus 把最新状态推给面板。C 侧会先把字符串拷成 NSString 再返回，
 // 因此这里的 C.CString 在调用后立刻释放是安全的。
 func setWindowStatus(st windowStatus) {
-	detail := darwinDetail(st)
+	detail := statusSummaryLine(st)
 	cState, cDetail := C.CString(st.State), C.CString(detail)
 	defer C.free(unsafe.Pointer(cState))
 	defer C.free(unsafe.Pointer(cDetail))
@@ -101,21 +99,6 @@ func setWindowStatus(st windowStatus) {
 		cBool(slices.Contains(st.Services, "steam")),
 		cBool(slices.Contains(st.Services, "github")),
 		cBool(st.Autostart))
-}
-
-// darwinDetail 生成一行能塞进 320pt 面板的摘要：服务组 · 隧道 · 流量 · 运行时长。
-// 完整信息仍在托盘提示和日志里，面板只留扫一眼就够的部分。
-func darwinDetail(st windowStatus) string {
-	parts := make([]string, 0, 4)
-	if len(st.Services) > 0 {
-		parts = append(parts, strings.Join(st.Services, "、"))
-	}
-	parts = append(parts, fmt.Sprintf("%d 隧道", st.ActiveTunnels),
-		fmt.Sprintf("↓%s ↑%s", units.Bytes(st.BytesIn), units.Bytes(st.BytesOut)))
-	if st.UptimeSec >= 60 {
-		parts = append(parts, units.Uptime(st.UptimeSec))
-	}
-	return strings.Join(parts, " · ")
 }
 
 // —— Go 侧的点击回调（由 Objective-C 在主线程调用）——
