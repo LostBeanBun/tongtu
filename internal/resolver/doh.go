@@ -53,19 +53,13 @@ type endpointState struct {
 	err     error
 }
 
-// lookupFlight 是一次进行中的 Lookup，后来的同域名请求直接等待它的结果。
-type lookupFlight struct {
+// flight 是一次进行中的同名解析（Lookup 或 LookupAllUncached），
+// 后来者直接等待它的结果，避免同时打满所有 DoH 端点。
+type flight struct {
 	done     chan struct{}
 	ips      []net.IP
 	err      error
 	canceled bool // 发起者被取消：等待者应重试，而不是收下取消错误
-}
-
-// allFlight 是一次进行中的 LookupAllUncached。
-type allFlight struct {
-	done     chan struct{}
-	ips      []net.IP
-	canceled bool
 }
 
 type statsCounters struct {
@@ -124,8 +118,8 @@ type Resolver struct {
 	state  map[string]endpointState
 
 	flightMu   sync.Mutex
-	lookups    map[string]*lookupFlight // 进行中的 Lookup（按主机名合并）
-	allFlights map[string]*allFlight    // 进行中的 LookupAllUncached
+	lookups    map[string]*flight // 进行中的 Lookup（按主机名合并）
+	allFlights map[string]*flight // 进行中的 LookupAllUncached
 
 	stats statsCounters
 }
@@ -153,16 +147,8 @@ func New(cfg Config, log *slog.Logger) *Resolver {
 	}
 	static := make(map[string][]net.IP, len(cfg.StaticHosts))
 	for h, raw := range cfg.StaticHosts {
-		host := normalizeHost(h)
-		if host == "" {
-			continue
-		}
 		for _, s := range raw {
-			ip := net.ParseIP(strings.TrimSpace(s))
-			if ip == nil || ip.To4() == nil || !validIP(ip) {
-				continue
-			}
-			static[host] = append(static[host], ip.To4())
+			addHostIP(static, h, s)
 		}
 	}
 	return &Resolver{
@@ -175,8 +161,8 @@ func New(cfg Config, log *slog.Logger) *Resolver {
 		neg:        make(map[string]negativeEntry),
 		order:      append([]string(nil), cfg.Endpoints...),
 		state:      make(map[string]endpointState),
-		lookups:    make(map[string]*lookupFlight),
-		allFlights: make(map[string]*allFlight),
+		lookups:    make(map[string]*flight),
+		allFlights: make(map[string]*flight),
 	}
 }
 
@@ -191,21 +177,15 @@ func (r *Resolver) mergeRemote(host string, out []net.IP) []net.IP {
 	}
 	seen := make(map[string]bool, len(extra)+len(out))
 	merged := make([]net.IP, 0, len(extra)+len(out))
-	for _, ip := range extra {
-		k := ip.String()
-		if seen[k] {
-			continue
+	for _, list := range [][]net.IP{extra, out} {
+		for _, ip := range list {
+			k := ip.String()
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			merged = append(merged, ip)
 		}
-		seen[k] = true
-		merged = append(merged, ip)
-	}
-	for _, ip := range out {
-		k := ip.String()
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		merged = append(merged, ip)
 	}
 	return merged
 }
@@ -227,7 +207,7 @@ func (r *Resolver) Lookup(ctx context.Context, host string) ([]net.IP, error) {
 	}
 	r.stats.cacheMisses.Add(1)
 	for {
-		fl, leader := r.joinLookup(host)
+		fl, leader := r.join(r.lookups, host)
 		if !leader {
 			r.stats.coalesced.Add(1)
 			select {
@@ -243,7 +223,7 @@ func (r *Resolver) Lookup(ctx context.Context, host string) ([]net.IP, error) {
 			}
 		}
 		ips, err := r.lookupUncoalesced(ctx, host)
-		r.finishLookup(host, fl, ips, err, ctx.Err() != nil)
+		r.finish(r.lookups, host, fl, ips, err, ctx.Err() != nil)
 		return ips, err
 	}
 }
@@ -299,21 +279,21 @@ func (r *Resolver) lookupUncoalesced(ctx context.Context, host string) ([]net.IP
 	return ips, nil
 }
 
-func (r *Resolver) joinLookup(host string) (*lookupFlight, bool) {
+func (r *Resolver) join(m map[string]*flight, host string) (*flight, bool) {
 	r.flightMu.Lock()
 	defer r.flightMu.Unlock()
-	if fl := r.lookups[host]; fl != nil {
+	if fl := m[host]; fl != nil {
 		return fl, false
 	}
-	fl := &lookupFlight{done: make(chan struct{})}
-	r.lookups[host] = fl
+	fl := &flight{done: make(chan struct{})}
+	m[host] = fl
 	return fl, true
 }
 
-func (r *Resolver) finishLookup(host string, fl *lookupFlight, ips []net.IP, err error, canceled bool) {
+func (r *Resolver) finish(m map[string]*flight, host string, fl *flight, ips []net.IP, err error, canceled bool) {
 	r.flightMu.Lock()
-	if r.lookups[host] == fl {
-		delete(r.lookups, host)
+	if m[host] == fl {
+		delete(m, host)
 	}
 	r.flightMu.Unlock()
 	fl.ips, fl.err, fl.canceled = cloneIPs(ips), err, canceled
@@ -382,7 +362,7 @@ func (r *Resolver) LookupAllUncached(ctx context.Context, host string) []net.IP 
 		return nil
 	}
 	for {
-		fl, leader := r.joinAll(host)
+		fl, leader := r.join(r.allFlights, host)
 		if !leader {
 			r.stats.coalesced.Add(1)
 			select {
@@ -396,30 +376,9 @@ func (r *Resolver) LookupAllUncached(ctx context.Context, host string) []net.IP 
 			}
 		}
 		ips, canceled := r.lookupAllUncached(ctx, host)
-		r.finishAll(host, fl, ips, canceled)
+		r.finish(r.allFlights, host, fl, ips, nil, canceled)
 		return ips
 	}
-}
-
-func (r *Resolver) joinAll(host string) (*allFlight, bool) {
-	r.flightMu.Lock()
-	defer r.flightMu.Unlock()
-	if fl := r.allFlights[host]; fl != nil {
-		return fl, false
-	}
-	fl := &allFlight{done: make(chan struct{})}
-	r.allFlights[host] = fl
-	return fl, true
-}
-
-func (r *Resolver) finishAll(host string, fl *allFlight, ips []net.IP, canceled bool) {
-	r.flightMu.Lock()
-	if r.allFlights[host] == fl {
-		delete(r.allFlights, host)
-	}
-	r.flightMu.Unlock()
-	fl.ips, fl.canceled = cloneIPs(ips), canceled
-	close(fl.done)
 }
 
 func (r *Resolver) lookupAllUncached(ctx context.Context, host string) ([]net.IP, bool) {
@@ -594,8 +553,8 @@ func (r *Resolver) Reset() {
 	r.state = make(map[string]endpointState)
 	r.mu.Unlock()
 	r.flightMu.Lock()
-	r.lookups = make(map[string]*lookupFlight)
-	r.allFlights = make(map[string]*allFlight)
+	r.lookups = make(map[string]*flight)
+	r.allFlights = make(map[string]*flight)
 	r.flightMu.Unlock()
 	if r.remote != nil {
 		r.remote.invalidate()
@@ -967,19 +926,9 @@ func parseHosts(text string, out map[string][]net.IP) int {
 		if len(fields) < 2 {
 			continue
 		}
-		ip := net.ParseIP(fields[0])
-		if ip == nil || ip.To4() == nil || !validIP(ip) {
-			continue
+		if addHostIP(out, fields[1], fields[0]) {
+			count++
 		}
-		host := normalizeHost(fields[1])
-		if host == "" {
-			continue
-		}
-		if hasIP(out[host], ip.To4()) {
-			continue
-		}
-		out[host] = append(out[host], ip.To4())
-		count++
 	}
 	return count
 }
@@ -991,4 +940,19 @@ func hasIP(ips []net.IP, ip net.IP) bool {
 		}
 	}
 	return false
+}
+
+// addHostIP 规范化并追加一条「主机名 -> IPv4」记录，返回是否新增。
+func addHostIP(out map[string][]net.IP, host, raw string) bool {
+	host = normalizeHost(host)
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if host == "" || ip == nil || ip.To4() == nil || !validIP(ip) {
+		return false
+	}
+	ip = ip.To4()
+	if hasIP(out[host], ip) {
+		return false
+	}
+	out[host] = append(out[host], ip)
+	return true
 }
