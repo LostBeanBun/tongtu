@@ -229,15 +229,6 @@ func InstallPrompt(certPath string) string {
 		fmt.Sprintf("证书文件：%s", certPath)
 }
 
-// CertInstalled 报告本地根证书是否已安装（不存在时生成一份，但不安装）。
-func CertInstalled(dir string) (bool, error) {
-	ca, err := LoadOrCreate(dir)
-	if err != nil {
-		return false, err
-	}
-	return Installed(ca)
-}
-
 // EnsureInstalled 确保根证书已安装到当前用户存储。
 func EnsureInstalled(dir string, ask func(prompt string) bool) (installed bool, err error) {
 	ca, err := LoadOrCreate(dir)
@@ -258,12 +249,6 @@ func EnsureInstalled(dir string, ask func(prompt string) bool) (installed bool, 
 		return false, err
 	}
 	return true, nil
-}
-
-// InstallIfNeeded 未安装时直接安装（调用方已经问过用户了）。
-func InstallIfNeeded(dir string) error {
-	_, err := EnsureInstalled(dir, func(string) bool { return true })
-	return err
 }
 
 func errorsFirst(a, b error) error {
