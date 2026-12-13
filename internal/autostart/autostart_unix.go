@@ -2,8 +2,21 @@
 
 package autostart
 
+import (
+	"errors"
+	"os"
+)
+
 // 开机自启与登录自愈在各平台只是「写哪个文件、怎么读回来」不同：
 // 这里统一入口与流程，平台文件只提供路径、安装、卸载、读取四个钩子。
+
+// removeIfExists 删除文件，不存在时视为成功。
+func removeIfExists(path string) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
 
 // EnableRun 写入登录自启项。
 func EnableRun(cmdLine string) error {
