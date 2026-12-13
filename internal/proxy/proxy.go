@@ -181,12 +181,7 @@ type countingBody struct {
 
 func (b *countingBody) Read(p []byte) (int, error) {
 	n, err := b.rc.Read(p)
-	if n > 0 {
-		b.n.Add(int64(n))
-		if b.host != nil {
-			b.host.Add(int64(n))
-		}
-	}
+	addBytes(n, b.n, b.host)
 	return n, err
 }
 
@@ -400,24 +395,25 @@ type countingConn struct {
 
 func (c *countingConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
-	if n > 0 {
-		c.in.Add(int64(n))
-		if c.hostIn != nil {
-			c.hostIn.Add(int64(n))
-		}
-	}
+	addBytes(n, c.in, c.hostIn)
 	return n, err
 }
 
 func (c *countingConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
-	if n > 0 {
-		c.out.Add(int64(n))
-		if c.hostOut != nil {
-			c.hostOut.Add(int64(n))
-		}
-	}
+	addBytes(n, c.out, c.hostOut)
 	return n, err
+}
+
+// addBytes 把一次读写量同时计入总流量与按主机流量（host 可为 nil）。
+func addBytes(n int, total, host *atomic.Int64) {
+	if n <= 0 {
+		return
+	}
+	total.Add(int64(n))
+	if host != nil {
+		host.Add(int64(n))
+	}
 }
 
 func (p *Proxy) Warm(ctx context.Context, hosts []string, workers int) {
