@@ -45,9 +45,9 @@ func (s *Server) Start() error {
 	}
 	s.ln = ln
 	mux := http.NewServeMux()
-	mux.HandleFunc("/status", s.handleStatus)
-	mux.HandleFunc("/mode", s.handleMode)
-	mux.HandleFunc("/shutdown", s.handleShutdown)
+	mux.HandleFunc("/status", allowMethod(http.MethodGet, s.handleStatus))
+	mux.HandleFunc("/mode", allowMethod(http.MethodPost, s.handleMode))
+	mux.HandleFunc("/shutdown", allowMethod(http.MethodPost, s.handleShutdown))
 	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		if err := s.srv.Serve(ln); err != nil && err != http.ErrServerClosed {
@@ -73,19 +73,22 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return nil
 }
 
-func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
+// allowMethod 只放行指定 HTTP 方法，其余返回 405。
+func allowMethod(method string, h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != method {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		h(w, r)
 	}
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, s.api.Status())
 }
 
 func (s *Server) handleMode(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	q := r.URL.Query()
 	sys, ok := parseBool(q.Get("sysproxy"))
 	if !ok {
@@ -100,10 +103,6 @@ func (s *Server) handleMode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	writeJSON(w, map[string]any{"ok": true})
 	if s.OnShutdown != nil {
 		go s.OnShutdown()
