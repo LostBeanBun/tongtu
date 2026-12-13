@@ -5,9 +5,7 @@ package sysproxy
 import (
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
-	"strings"
 	"time"
 )
 
@@ -67,26 +65,4 @@ func peerHoldsSystemProxy(live *Values, st *stateFile, myAddr string, listening 
 		return false
 	}
 	return heldIn(live, st.Addr) && listening(st.Addr)
-}
-
-// addrListening 判断本机代理地址是否仍在监听（只接受回环地址）。
-func addrListening(addr string) bool {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil || port == "" {
-		return false
-	}
-	switch strings.ToLower(host) {
-	case "localhost", "::1":
-	default:
-		ip := net.ParseIP(host)
-		if ip == nil || !ip.IsLoopback() {
-			return false
-		}
-	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 300*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
 }

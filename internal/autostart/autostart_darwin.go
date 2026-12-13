@@ -99,14 +99,6 @@ func plistPath(name string) (string, error) {
 	return filepath.Join(home, "Library", "LaunchAgents", name), nil
 }
 
-func removeIfExists(path string) error {
-	err := os.Remove(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return err
-}
-
 func writePlist(path, label string, args []string) error {
 	if len(args) == 0 {
 		return errors.New("自启命令不能为空")

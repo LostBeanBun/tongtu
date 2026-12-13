@@ -83,14 +83,6 @@ func desktopPath(name string) (string, error) {
 	return filepath.Join(base, "autostart", name), nil
 }
 
-func removeIfExists(path string) error {
-	err := os.Remove(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	return err
-}
-
 func writeDesktop(path, name, cmdLine string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
