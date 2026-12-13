@@ -7,9 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"strings"
 	"sync"
 	"time"
@@ -44,33 +44,9 @@ func (p *Proxy) EnableMITM(ca *mitm.CA, match func(host string) bool) {
 	if p.bufPool == nil {
 		p.bufPool = newProxyBufferPool()
 	}
-	mtr := &http.Transport{
-		DialTLSContext:        p.dialTLSNoSNI,
-		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          256,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   8 * time.Second,
-		ExpectContinueTimeout: time.Second,
-		DisableCompression:    true, // 纯转发，不改写 body
-	}
-	mrp := &httputil.ReverseProxy{
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			if pr.Out.URL.Scheme == "" {
-				pr.Out.URL.Scheme = "https"
-			}
-			if pr.Out.URL.Host == "" {
-				pr.Out.URL.Host = pr.Out.Host
-			}
-			pr.Out.Header.Del("Proxy-Connection")
-		},
-		Transport:      mtr,
-		ModifyResponse: stripAltSvc,
-		BufferPool:     p.bufPool,
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			p.log.Warn("无 SNI 反代失败", "host", r.Host, "err", err)
-			http.Error(w, "bad gateway: "+err.Error(), http.StatusBadGateway)
-		},
-	}
+	mtr := forwardTransport(8 * time.Second)
+	mtr.DialTLSContext = p.dialTLSNoSNI
+	mrp := p.reverseProxy(mtr, mitmRewrite, "无 SNI 反代失败", slog.LevelWarn)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !match(stripPort(r.Host)) {
 			http.Error(w, "host not allowed", http.StatusMisdirectedRequest)

@@ -85,32 +85,57 @@ func NewWithLookup(rs *rules.Set, lookup LookupFunc, log *slog.Logger) *Proxy {
 		bufPool: newProxyBufferPool(),
 	}
 	p.ruleSet.Store(rs)
-	p.tr = &http.Transport{
-		DialContext:           p.dialContext,
+	p.tr = forwardTransport(10 * time.Second)
+	p.tr.DialContext = p.dialContext
+	p.rp = p.reverseProxy(&countingTransport{base: p.tr, c: &p.c, hosts: p.hosts}, plainRewrite, "HTTP 转发失败", slog.LevelDebug)
+	return p
+}
+
+// forwardTransport 是普通转发与无 SNI 反代共用的连接池配置。
+func forwardTransport(tlsTimeout time.Duration) *http.Transport {
+	return &http.Transport{
 		ForceAttemptHTTP2:     false,
 		MaxIdleConns:          256,
 		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
+		TLSHandshakeTimeout:   tlsTimeout,
 		ExpectContinueTimeout: time.Second,
 		DisableCompression:    true, // 纯透传，不改写 body
 	}
-	p.rp = &httputil.ReverseProxy{
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			if pr.Out.URL.Scheme == "" {
-				pr.Out.URL.Scheme = "http"
-			}
-			pr.Out.Host = pr.Out.URL.Host
-			pr.Out.Header.Del("Proxy-Connection")
-		},
-		Transport:      &countingTransport{base: p.tr, c: &p.c, hosts: p.hosts},
+}
+
+// reverseProxy 组装两种转发共用的 ReverseProxy：剥离 Alt-Svc、复用缓冲区池，
+// 并把上游失败统一成 502。rewrite 决定出站 URL 与 Host 头如何补齐。
+func (p *Proxy) reverseProxy(tr http.RoundTripper, rewrite func(*httputil.ProxyRequest), errMsg string, level slog.Level) *httputil.ReverseProxy {
+	return &httputil.ReverseProxy{
+		Rewrite:        rewrite,
+		Transport:      tr,
 		ModifyResponse: stripAltSvc,
 		BufferPool:     p.bufPool,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
-			p.log.Debug("HTTP 转发失败", "host", r.Host, "err", err)
+			p.log.Log(r.Context(), level, errMsg, "host", r.Host, "err", err)
 			http.Error(w, "bad gateway: "+err.Error(), http.StatusBadGateway)
 		},
 	}
-	return p
+}
+
+// plainRewrite 补全普通 HTTP 转发的出站目标。
+func plainRewrite(pr *httputil.ProxyRequest) {
+	if pr.Out.URL.Scheme == "" {
+		pr.Out.URL.Scheme = "http"
+	}
+	pr.Out.Host = pr.Out.URL.Host
+	pr.Out.Header.Del("Proxy-Connection")
+}
+
+// mitmRewrite 补全无 SNI 反代的出站目标；Host 头保持客户端原样（不带端口）。
+func mitmRewrite(pr *httputil.ProxyRequest) {
+	if pr.Out.URL.Scheme == "" {
+		pr.Out.URL.Scheme = "https"
+	}
+	if pr.Out.URL.Host == "" {
+		pr.Out.URL.Host = pr.Out.Host
+	}
+	pr.Out.Header.Del("Proxy-Connection")
 }
 
 // countingTransport 把普通 HTTP 转发的请求/响应体字节也计入流量统计。
