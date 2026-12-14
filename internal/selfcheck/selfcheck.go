@@ -9,10 +9,15 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 	"tongtu/internal/resolver"
 	"tongtu/internal/rules"
 )
+
+// defaultProbeWorkers 是一次体检同时探测的域名数。每个域名内部还会并发查多个
+// DoH 端点，4 路已经能把整体耗时压到「最慢的个别域名」量级，又不至于一次打满端点。
+const defaultProbeWorkers = 4
 
 // DefaultHosts 是默认的体检域名：Steam 与 GitHub 及其主要附属站点。
 var DefaultHosts = []string{
@@ -137,18 +142,64 @@ type Prober struct {
 	MITMOn       bool   // 无 SNI 反代是否启用
 	MITMPatterns []string
 	Timeout      time.Duration // 单个域名的总超时（<=0 时用 20 秒）
+	Workers      int           // 同时体检的域名数（<=0 时用默认值 4）
 }
 
-// Run 逐个域名体检；ctx 取消时立刻收手（已测出的行照常返回）。
+// Run 并发体检一组域名。返回顺序与 hosts 一致；ctx 取消后不再派发新域名，
+// 已经开始的探测会尽快收手，只返回已完成的行。
 func (p *Prober) Run(ctx context.Context, hosts []string) []Row {
-	rows := make([]Row, 0, len(hosts))
-	for _, h := range hosts {
+	workers := p.Workers
+	if workers <= 0 {
+		workers = defaultProbeWorkers
+	}
+	return runProbes(ctx, hosts, workers, p.probe)
+}
+
+// runProbes 有界并发执行 probe，并把结果按原顺序拼回。
+// 抽出独立函数是为了能直接验证顺序与并发上限，不依赖真实网络。
+func runProbes(ctx context.Context, hosts []string, workers int, probe func(context.Context, string) Row) []Row {
+	if len(hosts) == 0 {
+		return nil
+	}
+	if workers <= 0 {
+		workers = 1
+	}
+	if workers > len(hosts) {
+		workers = len(hosts)
+	}
+	rows := make([]Row, len(hosts))
+	done := make([]bool, len(hosts))
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+schedule:
+	for i, host := range hosts {
 		if ctx.Err() != nil {
 			break
 		}
-		rows = append(rows, p.probe(ctx, h))
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break schedule
+		}
+		wg.Add(1)
+		go func(i int, host string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
+			}
+			rows[i] = probe(ctx, host)
+			done[i] = true
+		}(i, host)
 	}
-	return rows
+	wg.Wait()
+	out := make([]Row, 0, len(hosts))
+	for i := range hosts {
+		if done[i] {
+			out = append(out, rows[i])
+		}
+	}
+	return out
 }
 
 func (p *Prober) probe(ctx context.Context, host string) Row {

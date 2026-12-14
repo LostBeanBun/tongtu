@@ -869,18 +869,30 @@ func (a *App) PauseDeadline() (time.Time, bool) {
 }
 
 func (a *App) Probe(ctx context.Context, host string) selfcheck.Row {
+	if rows := a.ProbeAll(ctx, []string{host}); len(rows) > 0 {
+		return rows[0]
+	}
+	return selfcheck.Row{Host: host, Verdict: selfcheck.VerdictFail}
+}
+
+// ProbeAll 用运行中的解析器（含 DNS 缓存与端点健康状态）并发体检一组域名，
+// 界面自检因此不必再新建一个 Resolver，也能复用已经预热过的结果。
+func (a *App) ProbeAll(ctx context.Context, hosts []string) []selfcheck.Row {
 	a.mu.Lock()
-	res, running, mitmOn, patterns := a.res, a.runningLocked(), a.mitmCa != nil, append([]string(nil), a.cfg.MITMPatterns()...)
 	listen := ""
 	if a.ln != nil {
 		listen = a.ln.Addr().String()
 	}
-	a.mu.Unlock()
-	p := &selfcheck.Prober{Res: res, Listen: listen, ProxyUp: running, MITMOn: mitmOn, MITMPatterns: patterns, Timeout: 20 * time.Second}
-	if rows := p.Run(ctx, []string{host}); len(rows) > 0 {
-		return rows[0]
+	p := &selfcheck.Prober{
+		Res:          a.res,
+		Listen:       listen,
+		ProxyUp:      a.runningLocked(),
+		MITMOn:       a.mitmCa != nil,
+		MITMPatterns: append([]string(nil), a.cfg.MITMPatterns()...),
+		Timeout:      20 * time.Second,
 	}
-	return selfcheck.Row{Host: host, Verdict: selfcheck.VerdictFail}
+	a.mu.Unlock()
+	return p.Run(ctx, hosts)
 }
 
 type Health struct {

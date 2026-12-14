@@ -443,7 +443,7 @@ func wireWindowActions(a *app.App, cfg *config.Config, quit func()) {
 			},
 			Quit:       quit,
 			Refresh:    func() { setWindowStatus(windowStatusOf(a, cfg)) },
-			SelfTest:   func(ctx context.Context) []selfcheck.Row { return runSelfCheck(ctx, a, cfg) },
+			SelfTest:   func(ctx context.Context) []selfcheck.Row { return runSelfCheck(ctx, a) },
 			EnsureCert: func() (bool, error) { return tray.EnsureCert(a.DataDir()) },
 			StopAll:    a.StopAll,
 			PauseFor:   a.PauseFor,

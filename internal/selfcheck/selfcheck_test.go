@@ -3,7 +3,9 @@ package selfcheck
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestVerdictWord(t *testing.T) {
@@ -112,5 +114,60 @@ func TestRunStopsOnCancelledContext(t *testing.T) {
 	cancel()
 	if rows := p.Run(ctx, DefaultHosts); len(rows) != 0 {
 		t.Errorf("ctx 已取消时不该继续体检，实际 %d 行", len(rows))
+	}
+}
+
+func TestRunProbesKeepsOrderAndBoundsWorkers(t *testing.T) {
+	hosts := []string{"a", "b", "c", "d", "e", "f"}
+	var active, peak atomic.Int32
+	probe := func(_ context.Context, host string) Row {
+		n := active.Add(1)
+		for {
+			p := peak.Load()
+			if n <= p || peak.CompareAndSwap(p, n) {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+		active.Add(-1)
+		return Row{Host: host, Verdict: VerdictOK}
+	}
+	rows := runProbes(context.Background(), hosts, 3, probe)
+	if len(rows) != len(hosts) {
+		t.Fatalf("返回 %d 行，期望 %d 行", len(rows), len(hosts))
+	}
+	for i, r := range rows {
+		if r.Host != hosts[i] {
+			t.Errorf("第 %d 行是 %q，期望 %q（顺序必须与输入一致）", i, r.Host, hosts[i])
+		}
+	}
+	if got := peak.Load(); got > 3 {
+		t.Errorf("并发数达到 %d，超过上限 3", got)
+	} else if got < 2 {
+		t.Errorf("并发数只有 %d，应该确实并行执行", got)
+	}
+}
+
+func TestRunProbesStopsSchedulingAfterCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var started atomic.Int32
+	probe := func(_ context.Context, host string) Row {
+		if started.Add(1) == 1 {
+			cancel()
+		}
+		return Row{Host: host, Verdict: VerdictOK}
+	}
+	rows := runProbes(ctx, []string{"a", "b", "c", "d"}, 1, probe)
+	if len(rows) != 1 {
+		t.Fatalf("取消后应只返回已完成的行，实际 %d 行: %+v", len(rows), rows)
+	}
+}
+
+func TestRunProbesEmpty(t *testing.T) {
+	if rows := runProbes(context.Background(), nil, 4, func(context.Context, string) Row {
+		t.Fatal("空输入不应调用 probe")
+		return Row{}
+	}); rows != nil {
+		t.Errorf("空输入应返回 nil，实际 %+v", rows)
 	}
 }

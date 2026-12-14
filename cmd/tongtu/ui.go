@@ -3,15 +3,11 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
 	"log/slog"
 	"strconv"
 	"strings"
 	"time"
 	"tongtu/internal/app"
-	"tongtu/internal/config"
-	"tongtu/internal/control"
-	"tongtu/internal/resolver"
 	"tongtu/internal/selfcheck"
 	"tongtu/internal/units"
 	"unicode"
@@ -138,21 +134,10 @@ func statusSummaryLine(st windowStatus) string {
 	return strings.Join(parts, " · ")
 }
 
-func runSelfCheck(ctx context.Context, a *app.App, cfg *config.Config) []selfcheck.Row {
-	st := a.Status()
-	listen := st.Listen
-	if listen == "" {
-		listen = cfg.Listen
-	}
-	res := resolver.New(resolver.Config{
-		Endpoints: cfg.DNS.Endpoints, Timeout: cfg.DNSTimeout(),
-		CacheMin: time.Duration(cfg.DNS.CacheMinSec) * time.Second, CacheMax: time.Duration(cfg.DNS.CacheMaxSec) * time.Second,
-		RemoteHosts: cfg.DNS.RemoteHosts, StaticHosts: cfg.DNS.StaticHosts,
-	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	p := &selfcheck.Prober{Res: res, Listen: listen, ProxyUp: control.Running(listen), MITMOn: st.MITM, MITMPatterns: cfg.MITMPatterns(), Timeout: 20 * time.Second}
+func runSelfCheck(ctx context.Context, a *app.App) []selfcheck.Row {
 	ctx, cancel := context.WithTimeout(ctx, selfCheckTimeout)
 	defer cancel()
-	return p.Run(ctx, selfcheck.DefaultHosts)
+	return a.ProbeAll(ctx, selfcheck.DefaultHosts)
 }
 
 func selfCheckRows(rows []selfcheck.Row) []summaryRow {
