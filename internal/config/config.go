@@ -360,6 +360,25 @@ func (c *Config) Check(knownServices []string) []string {
 	return problems
 }
 
+// ListenWarning 在 listen 不只对本机开放时给出安全提醒；仅回环地址返回空串。
+// 本地代理没有认证，监听在 0.0.0.0 / 局域网地址（包括省略主机名的 ":19180"）等于
+// 把本机网络出口和反代站点共享给同一网络的所有设备。
+func (c *Config) ListenWarning() string {
+	host, _, err := net.SplitHostPort(c.Listen)
+	if err != nil || isLoopbackHost(host) {
+		return "" // 格式问题由 Check 报告
+	}
+	return fmt.Sprintf("listen %s 暴露到本机之外：本地代理没有认证，同一网络的其他设备可能借此上网或访问反代站点（仅本机使用请改为 127.0.0.1 开头）", c.Listen)
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func addrProblem(name, addr string, requireLoopback bool) string {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {

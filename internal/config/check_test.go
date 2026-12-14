@@ -21,6 +21,27 @@ func TestCheckAcceptsLoopbackControlSpellings(t *testing.T) {
 	}
 }
 
+func TestListenWarning(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:19180", "localhost:19180", "[::1]:19180"} {
+		cfg := Default()
+		cfg.Listen = addr
+		if w := cfg.ListenWarning(); w != "" {
+			t.Errorf("回环地址 %q 不应告警，实际: %s", addr, w)
+		}
+	}
+	for _, addr := range []string{"0.0.0.0:19180", ":19180", "192.168.1.10:19180", "[::]:19180"} {
+		cfg := Default()
+		cfg.Listen = addr
+		w := cfg.ListenWarning()
+		if !strings.Contains(w, "暴露到本机之外") {
+			t.Errorf("非回环地址 %q 应告警，实际: %q", addr, w)
+		}
+		if got := cfg.Check([]string{"steam", "github"}); len(got) != 0 {
+			t.Errorf("非回环 listen 只是提醒、不应让检查失败: %v", got)
+		}
+	}
+}
+
 func TestCheckReportsProblems(t *testing.T) {
 	cfg := Default()
 	cfg.Listen = "127.0.0.1"

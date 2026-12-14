@@ -39,15 +39,19 @@ var configCheckCmd = &cobra.Command{
 		cfg, err := config.Load(path)
 		if err != nil {
 			if flagConfigCheckJSON {
-				writeConfigCheckJSON(path, []string{err.Error()})
+				writeConfigCheckJSON(path, []string{err.Error()}, "")
 			}
 			return err
 		}
 		problems := cfg.Check(rules.BuiltinIDs())
+		warning := cfg.ListenWarning()
 		if flagConfigCheckJSON {
-			writeConfigCheckJSON(path, problems)
+			writeConfigCheckJSON(path, problems, warning)
 		} else {
 			printConfigSummary(path, cfg)
+			if warning != "" {
+				fmt.Printf("提醒: %s\n", warning)
+			}
 			if len(problems) == 0 {
 				fmt.Println("检查结果: 通过")
 			} else {
@@ -76,7 +80,7 @@ func printConfigSummary(path string, cfg *config.Config) {
 	fmt.Printf("DoH 端点: %d 个 · 反代: %s（%d 个域名）\n", len(cfg.DNS.Endpoints), mitm, len(cfg.MITMPatterns()))
 }
 
-func writeConfigCheckJSON(path string, problems []string) {
+func writeConfigCheckJSON(path string, problems []string, warning string) {
 	if problems == nil {
 		problems = []string{}
 	}
@@ -84,7 +88,11 @@ func writeConfigCheckJSON(path string, problems []string) {
 		OK       bool     `json:"ok"`
 		Path     string   `json:"path"`
 		Problems []string `json:"problems"`
-	}{OK: len(problems) == 0, Path: path, Problems: problems}
+		Warnings []string `json:"warnings"`
+	}{OK: len(problems) == 0, Path: path, Problems: problems, Warnings: []string{}}
+	if warning != "" {
+		out.Warnings = append(out.Warnings, warning)
+	}
 	b, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return

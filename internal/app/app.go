@@ -176,6 +176,9 @@ func (a *App) Start() error {
 		return fmt.Errorf("监听 %s 失败: %w", a.cfg.Listen, err)
 	}
 	a.serveProxyLocked(ln)
+	if warn := a.cfg.ListenWarning(); warn != "" {
+		a.log.Warn(warn)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.cancel = cancel
 	a.loopCtx = ctx

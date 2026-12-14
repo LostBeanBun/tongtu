@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,6 +37,39 @@ func TestAppLifecycle(t *testing.T) {
 	must(t, a.Shutdown(ctx))
 	check(t, !a.Status().Running, "停止后不应为运行中")
 	must(t, a.Shutdown(ctx))
+}
+
+func TestStartWarnsOnNonLoopbackListen(t *testing.T) {
+	rs, err := rules.Load([]string{"steam"})
+	must(t, err)
+	var buf lockedBuffer
+	cfg := config.Default()
+	cfg.Listen = "0.0.0.0:0"
+	cfg.SystemProxy, cfg.MITM.Enabled = false, false
+	a := New(Options{Config: cfg, Rules: rs, Log: slog.New(slog.NewTextHandler(&buf, nil))})
+	must(t, a.Start())
+	t.Cleanup(func() { shutdownTestApp(t, a) })
+	if !strings.Contains(buf.String(), "暴露到本机之外") {
+		t.Errorf("非回环监听应输出安全提醒，实际日志: %s", buf.String())
+	}
+}
+
+// lockedBuffer 让测试能在服务运行期间安全读取日志（健康检查等后台协程也会写）。
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
 
 func TestStartTwiceFails(t *testing.T) {
