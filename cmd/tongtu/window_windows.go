@@ -187,6 +187,15 @@ func (w *logWindow) recentText(n int) string {
 	return b.String()
 }
 
+// size 返回这一行占用的近似字节数（含换行），用于界面的行数 / 体积上限。
+func (l logLine) size() int {
+	n := 2
+	for _, s := range l.Spans {
+		n += len(s.Text)
+	}
+	return n
+}
+
 func (w *logWindow) addLines(lines []logLine) {
 	if len(lines) == 0 {
 		return

@@ -181,13 +181,6 @@ func (l logLine) plain() string {
 	}
 	return b.String()
 }
-func (l logLine) size() int {
-	n := 2
-	for _, s := range l.Spans {
-		n += len(s.Text)
-	}
-	return n
-}
 
 type logSink interface {
 	addLines([]logLine)
