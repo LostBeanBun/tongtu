@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -229,6 +230,38 @@ func TestCertStoreUnsupportedOnNonWindows(t *testing.T) {
 	}
 	if err := Uninstall(ca); err == nil {
 		t.Error("Uninstall 在非 Windows 平台应返回错误")
+	}
+}
+
+func TestLeafCacheBounded(t *testing.T) {
+	ca, err := LoadOrCreate(t.TempDir())
+	must(t, err)
+	total := maxLeafCache + 16
+	for i := 0; i < total; i++ {
+		host := fmt.Sprintf("leaf-%d.example.com", i)
+		if _, err := ca.Leaf(host); err != nil {
+			t.Fatalf("签发 %s 失败: %v", host, err)
+		}
+	}
+	if len(ca.leafs) != maxLeafCache {
+		t.Fatalf("叶证书缓存 %d 条，期望上限 %d", len(ca.leafs), maxLeafCache)
+	}
+	if len(ca.leafOrder) != maxLeafCache {
+		t.Fatalf("淘汰队列 %d 条，期望与缓存一致（%d）", len(ca.leafOrder), maxLeafCache)
+	}
+	if _, ok := ca.leafs["leaf-0.example.com"]; ok {
+		t.Error("最旧的叶证书应被淘汰")
+	}
+	latest := fmt.Sprintf("leaf-%d.example.com", total-1)
+	if _, ok := ca.leafs[latest]; !ok {
+		t.Errorf("最新签发的 %s 不应被淘汰", latest)
+	}
+	if _, err := ca.Leaf("leaf-0.example.com"); err != nil { // 重新签发一次，确认不会重复入队
+		t.Fatalf("重新签发失败: %v", err)
+	}
+	if len(ca.leafs) != maxLeafCache || len(ca.leafOrder) != maxLeafCache {
+		t.Fatalf("重新签发后缓存 %d 条 / 队列 %d 条，期望都保持 %d",
+			len(ca.leafs), len(ca.leafOrder), maxLeafCache)
 	}
 }
 

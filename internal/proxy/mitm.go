@@ -276,11 +276,18 @@ func normalizeCandidate(ip net.IP) net.IP {
 
 const goodTTL = 10 * time.Minute
 
+// maxGoodEntries 限制优选 IP 缓存的主机数。反代域名支持通配，长时间访问大量
+// 子域时缓存不能无限增长；满了随机淘汰一条，热点域名通常会被立刻重新预热。
+const maxGoodEntries = 1024
+
 func (p *Proxy) goodIP(host string) (net.IP, bool) {
 	p.goodMu.Lock()
 	defer p.goodMu.Unlock()
 	e, ok := p.good[host]
 	if !ok || !e.exp.After(time.Now()) {
+		if ok {
+			delete(p.good, host)
+		}
 		return nil, false
 	}
 	return e.ip, true
@@ -289,6 +296,12 @@ func (p *Proxy) goodIP(host string) (net.IP, bool) {
 func (p *Proxy) rememberGood(host string, ip net.IP) {
 	p.goodMu.Lock()
 	defer p.goodMu.Unlock()
+	if _, exists := p.good[host]; !exists && len(p.good) >= maxGoodEntries {
+		for h := range p.good {
+			delete(p.good, h)
+			break
+		}
+	}
 	p.good[host] = goodEntry{ip: ip, exp: time.Now().Add(goodTTL)}
 }
 

@@ -418,6 +418,21 @@ func TestGoodIPCacheLifecycle(t *testing.T) {
 	check(t, !ok, "forgetGood 后不应再命中")
 }
 
+func TestGoodCacheBounded(t *testing.T) {
+	p := NewWithLookup(mustRules(t), failLookup(t, "缓存测试不应触发白名单解析"), discardLog())
+	ip := net.IPv4(203, 0, 113, 11)
+	for i := 0; i < maxGoodEntries+8; i++ {
+		p.rememberGood(fmt.Sprintf("good-%d.example.com", i), ip)
+	}
+	p.goodMu.Lock()
+	n := len(p.good)
+	p.goodMu.Unlock()
+	check(t, n == maxGoodEntries, "优选缓存 %d 条，期望上限 %d", n, maxGoodEntries)
+	if got, ok := p.goodIP(fmt.Sprintf("good-%d.example.com", maxGoodEntries+7)); !ok || !got.Equal(ip) {
+		t.Error("最新写入的优选条目不应被淘汰")
+	}
+}
+
 func TestEnableMITMClearsGoodCache(t *testing.T) {
 	p, _ := newMITMTestProxy(t, "steamcommunity.com")
 	p.rememberGood("steamcommunity.com", net.IPv4(203, 0, 113, 8))

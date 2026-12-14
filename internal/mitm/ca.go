@@ -24,16 +24,21 @@ import (
 const (
 	caCertFile = "ca.crt"
 	caKeyFile  = "ca.key"
+
+	// maxLeafCache 限制按 SNI 缓存的叶证书数量。每个叶证书都带一把独立私钥，
+	// 不设上限时，通配反代域名下的海量子域会让内存随访问量一直增长。
+	maxLeafCache = 256
 )
 
 // CA 是本地根证书及其签发能力。
 type CA struct {
-	dir   string
-	cert  *x509.Certificate
-	key   *ecdsa.PrivateKey
-	pem   []byte
-	mu    sync.Mutex
-	leafs map[string]*tls.Certificate
+	dir       string
+	cert      *x509.Certificate
+	key       *ecdsa.PrivateKey
+	pem       []byte
+	mu        sync.Mutex
+	leafs     map[string]*tls.Certificate
+	leafOrder []string // 叶证书的签发顺序，缓存满时淘汰最旧的一条
 }
 
 // CertPaths 返回 CA 证书/私钥文件路径。
@@ -167,8 +172,30 @@ func (ca *CA) Leaf(host string) (*tls.Certificate, error) {
 		Certificate: [][]byte{der, ca.cert.Raw},
 		PrivateKey:  key,
 	}
-	ca.leafs[host] = leaf
+	ca.rememberLeafLocked(host, leaf)
 	return leaf, nil
+}
+
+// rememberLeafLocked 写入叶证书缓存；满时按签发顺序淘汰最旧的一条（调用方需持有 ca.mu）。
+func (ca *CA) rememberLeafLocked(host string, leaf *tls.Certificate) {
+	if len(ca.leafs) >= maxLeafCache {
+		for len(ca.leafOrder) > 0 {
+			old := ca.leafOrder[0]
+			ca.leafOrder = ca.leafOrder[1:]
+			if _, ok := ca.leafs[old]; ok {
+				delete(ca.leafs, old)
+				break
+			}
+		}
+		if len(ca.leafs) >= maxLeafCache {
+			for h := range ca.leafs { // 兜底：正常路径不会走到这里
+				delete(ca.leafs, h)
+				break
+			}
+		}
+	}
+	ca.leafs[host] = leaf
+	ca.leafOrder = append(ca.leafOrder, host)
 }
 
 // PEM 返回 CA 证书 PEM 内容。
