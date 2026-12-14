@@ -78,16 +78,35 @@ func configPath() string {
 	return config.DefaultPath()
 }
 
-func newLogger(cfg *config.Config) *slog.Logger {
-	level := slog.LevelInfo
-	switch strings.ToLower(cfg.Log.Level) {
+// logLevel 是所有 handler 共用的运行时日志级别：配置文件里的 log.level 改动
+// 保存后直接 Set，无需重建 logger 或重启进程。
+var logLevel = new(slog.LevelVar)
+
+func parseLogLevel(s string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "debug":
-		level = slog.LevelDebug
+		return slog.LevelDebug
 	case "warn", "warning":
-		level = slog.LevelWarn
+		return slog.LevelWarn
 	case "error":
-		level = slog.LevelError
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
 	}
+}
+
+// setLogLevel 应用新的日志级别，返回是否真的发生了变化。
+func setLogLevel(s string) bool {
+	lvl := parseLogLevel(s)
+	if logLevel.Level() == lvl {
+		return false
+	}
+	logLevel.Set(lvl)
+	return true
+}
+
+func newLogger(cfg *config.Config) *slog.Logger {
+	logLevel.Set(parseLogLevel(cfg.Log.Level))
 	writers := []io.Writer{os.Stderr}
 	if path := cfg.LogFilePath(); path != "" {
 		if f, err := openLogFile(path); err == nil {
@@ -96,10 +115,10 @@ func newLogger(cfg *config.Config) *slog.Logger {
 			fmt.Fprintln(os.Stderr, "警告: 日志文件打开失败:", err)
 		}
 	}
-	opts := &slog.HandlerOptions{Level: level}
+	opts := &slog.HandlerOptions{Level: logLevel}
 	handlers := logHandlers{slog.NewTextHandler(logFanout(writers), opts)}
 	if sink := logDisplay(); sink != nil {
-		handlers = append(handlers, newWindowHandler(sink, level))
+		handlers = append(handlers, newWindowHandler(sink, logLevel))
 	}
 	return slog.New(handlers)
 }
@@ -516,10 +535,15 @@ func watchConfigFile(ctx context.Context, a *app.App, path string, log *slog.Log
 			continue
 		}
 		lastErr = ""
+		levelChanged := setLogLevel(next.Log.Level)
 		if changed, err := a.ReloadRules(next); err != nil {
 			log.Warn("重新应用配置失败（继续使用原来的规则）", "err", err)
-		} else if changed {
-			log.Info("配置已热生效", "services", next.Services, "自定义域名", len(next.ProxyPatterns()), "反代域名", len(next.MITMPatterns()))
+		} else if changed || levelChanged {
+			log.Info("配置已热生效（端口与 DNS 端点仍需重启）",
+				"services", next.Services,
+				"自定义域名", len(next.ProxyPatterns()),
+				"反代域名", len(next.MITMPatterns()),
+				"日志级别", next.Log.Level)
 		}
 	}
 }

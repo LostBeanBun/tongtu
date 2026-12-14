@@ -325,16 +325,16 @@ func (hs logHandlers) WithGroup(name string) slog.Handler {
 
 type windowHandler struct {
 	sink   logSink
-	level  slog.Level
+	level  slog.Leveler
 	attrs  []slog.Attr
 	prefix string
 }
 
-func newWindowHandler(sink logSink, level slog.Level) *windowHandler {
+func newWindowHandler(sink logSink, level slog.Leveler) *windowHandler {
 	return &windowHandler{sink: sink, level: level}
 }
 func (h *windowHandler) Enabled(_ context.Context, l slog.Level) bool {
-	return h.sink != nil && l >= h.level
+	return h.sink != nil && l >= h.level.Level()
 }
 func (h *windowHandler) Handle(_ context.Context, r slog.Record) error {
 	if h.sink != nil {
