@@ -64,7 +64,7 @@ go test ./...
 2. 提交变更并推送 `vX.Y.Z` 标签，[release.yml](.github/workflows/release.yml) 将自动完成测试、多平台构建并发布 GitHub Release：
 
 ```bash
-git tag -a v1.2.0 -m "通途 v1.2.0"
+git tag -a v1.3.0 -m "通途 v1.3.0"
 git push origin main --tags
 ```
 
