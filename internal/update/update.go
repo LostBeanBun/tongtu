@@ -102,8 +102,8 @@ func (c Checker) Check(ctx context.Context, current string) (Result, error) {
 		return res, fmt.Errorf("最新版本号无法解析：%w", err)
 	}
 	res.Latest = strings.TrimPrefix(strings.TrimPrefix(latest, "v"), "V")
-	res.URL = payload.HTMLURL
-	if res.URL == "" {
+	res.URL = strings.TrimSpace(payload.HTMLURL)
+	if !strings.HasPrefix(strings.ToLower(res.URL), "https://") {
 		res.URL = "https://github.com/" + repo + "/releases"
 	}
 	res.Published = payload.PublishedAt

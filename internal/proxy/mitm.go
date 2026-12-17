@@ -55,9 +55,13 @@ func (p *Proxy) EnableMITM(ca *mitm.CA, match func(host string) bool) {
 		mrp.ServeHTTP(w, r)
 	})
 	p.mitmMu.Lock()
+	oldMtr := p.mtr
 	p.mitmCa, p.matchMITM = ca, match
 	p.mtr, p.mrp, p.mitmHandler = mtr, mrp, handler
 	p.mitmMu.Unlock()
+	if oldMtr != nil {
+		oldMtr.CloseIdleConnections()
+	}
 	p.goodMu.Lock()
 	p.good = make(map[string]goodEntry)
 	p.goodMu.Unlock()
@@ -65,9 +69,15 @@ func (p *Proxy) EnableMITM(ca *mitm.CA, match func(host string) bool) {
 }
 
 // DisableMITM 热停用无 SNI 反代：之后的 CONNECT 不再本地解密（走普通隧道）。
-// 已建立的在途连接不受影响，因此这里只翻标志、保留内部组件。
+// 已建立的在途连接不受影响，同时回收旧反代传输层的空闲上游连接。
 func (p *Proxy) DisableMITM() {
 	p.mitmActive.Store(false)
+	p.mitmMu.RLock()
+	mtr := p.mtr
+	p.mitmMu.RUnlock()
+	if mtr != nil {
+		mtr.CloseIdleConnections()
+	}
 }
 
 // MITMEnabled 报告无 SNI 反代当前是否启用。
@@ -95,7 +105,7 @@ func (p *Proxy) mitmHandlerSnapshot() http.Handler {
 	return p.mitmHandler
 }
 
-func (p *Proxy) handleMITMConnect(w http.ResponseWriter, r *http.Request, target string) {
+func (p *Proxy) handleMITMConnect(w http.ResponseWriter, r *http.Request, target string, hs *hostCounters) {
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		http.Error(w, "hijack unsupported", http.StatusInternalServerError)
@@ -113,8 +123,9 @@ func (p *Proxy) handleMITMConnect(w http.ResponseWriter, r *http.Request, target
 	if port == "" {
 		port = "443"
 	}
-	host := stripPort(target)
-	hs := p.hosts.get(host)
+	if hs == nil {
+		hs = p.hosts.get(stripPort(target))
+	}
 	p.c.tunnels.Add(1)
 	if hs != nil {
 		hs.tunnels.Add(1)
@@ -187,7 +198,11 @@ func (p *Proxy) tlsServerConfig() *tls.Config {
 
 func (p *Proxy) serveOneConn(conn net.Conn, handler http.Handler) {
 	l := &singleConnListener{conn: conn, addr: conn.RemoteAddr(), done: make(chan struct{})}
-	_ = (&http.Server{Handler: handler, ReadHeaderTimeout: 30 * time.Second}).Serve(l)
+	_ = (&http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 30 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}).Serve(l)
 }
 
 func (p *Proxy) dialTLSNoSNI(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -254,7 +269,7 @@ func (p *Proxy) mitmCandidates(ctx context.Context, host string) []net.IP {
 		if ip == nil || ip.IsUnspecified() {
 			continue
 		}
-		if !p.allowLoopback && (ip.IsLoopback() || ip.IsPrivate()) {
+		if !p.allowLoopback && (ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast()) {
 			continue
 		}
 		key := ip.String()
@@ -280,7 +295,12 @@ const goodTTL = 10 * time.Minute
 // 子域时缓存不能无限增长；满了随机淘汰一条，热点域名通常会被立刻重新预热。
 const maxGoodEntries = 1024
 
+func normalizeGoodHost(host string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+}
+
 func (p *Proxy) goodIP(host string) (net.IP, bool) {
+	host = normalizeGoodHost(host)
 	p.goodMu.Lock()
 	defer p.goodMu.Unlock()
 	e, ok := p.good[host]
@@ -294,6 +314,7 @@ func (p *Proxy) goodIP(host string) (net.IP, bool) {
 }
 
 func (p *Proxy) rememberGood(host string, ip net.IP) {
+	host = normalizeGoodHost(host)
 	p.goodMu.Lock()
 	defer p.goodMu.Unlock()
 	if _, exists := p.good[host]; !exists && len(p.good) >= maxGoodEntries {
@@ -306,6 +327,7 @@ func (p *Proxy) rememberGood(host string, ip net.IP) {
 }
 
 func (p *Proxy) forgetGood(host string) {
+	host = normalizeGoodHost(host)
 	p.goodMu.Lock()
 	defer p.goodMu.Unlock()
 	delete(p.good, host)

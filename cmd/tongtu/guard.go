@@ -166,12 +166,9 @@ func startGuard(log *slog.Logger) {
 		guard.mu.Unlock()
 		return
 	}
-	if guard.started {
-		alive := guard.alive
+	if guard.started && guard.alive {
 		guard.mu.Unlock()
-		if alive {
-			return
-		}
+		return
 	}
 	guard.started = true
 	token := guard.token

@@ -3,6 +3,7 @@
 package sysproxy
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,7 +12,22 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 )
+
+const linuxCmdTimeout = 5 * time.Second
+
+func runLinuxCmd(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), linuxCmdTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).CombinedOutput()
+}
+
+func outputLinuxCmd(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), linuxCmdTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, name, args...).Output()
+}
 
 type linuxProxyState struct {
 	Backend      string `json:"backend"` // "gnome" | "kde"
@@ -49,7 +65,8 @@ func hasGnomeProxySchema() bool {
 	if _, err := exec.LookPath("gsettings"); err != nil {
 		return false
 	}
-	return exec.Command("gsettings", "get", "org.gnome.system.proxy", "mode").Run() == nil
+	_, err := runLinuxCmd("gsettings", "get", "org.gnome.system.proxy", "mode")
+	return err == nil
 }
 
 func kdeWriteBin() string {
@@ -71,7 +88,7 @@ func kdeReadBin() string {
 }
 
 func gsettingsGet(schema, key string) string {
-	out, err := exec.Command("gsettings", "get", schema, key).Output()
+	out, err := outputLinuxCmd("gsettings", "get", schema, key)
 	if err != nil {
 		return ""
 	}
@@ -129,7 +146,7 @@ func readGnomeValues() (*Values, error) {
 func readKDEValues() (*Values, error) {
 	bin := kdeReadBin()
 	read := func(key string) string {
-		out, err := exec.Command(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", key).Output()
+		out, err := outputLinuxCmd(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", key)
 		if err != nil {
 			return ""
 		}
@@ -161,25 +178,26 @@ func platformEnable(addr string, prev *Values) error {
 	if err != nil {
 		return fmt.Errorf("无效代理地址 %q: %w", addr, err)
 	}
+	var prevState linuxProxyState
 	backend := detectLinuxBackend()
 	if prev != nil && len(prev.Extra) > 0 {
-		var st linuxProxyState
-		if json.Unmarshal(prev.Extra, &st) == nil && st.Backend != "" {
-			backend = st.Backend
+		if json.Unmarshal(prev.Extra, &prevState) == nil && prevState.Backend != "" {
+			backend = prevState.Backend
 		}
 	}
 	switch backend {
 	case "gnome":
+		ignoreHosts := mergeGnomeIgnoreHosts(prevState.IgnoreHosts)
 		cmds := [][]string{
 			{"gsettings", "set", "org.gnome.system.proxy.http", "host", host},
 			{"gsettings", "set", "org.gnome.system.proxy.http", "port", portStr},
 			{"gsettings", "set", "org.gnome.system.proxy.https", "host", host},
 			{"gsettings", "set", "org.gnome.system.proxy.https", "port", portStr},
-			{"gsettings", "set", "org.gnome.system.proxy", "ignore-hosts", "['localhost', '127.0.0.0/8', '::1']"},
+			{"gsettings", "set", "org.gnome.system.proxy", "ignore-hosts", ignoreHosts},
 			{"gsettings", "set", "org.gnome.system.proxy", "mode", "manual"},
 		}
 		for _, args := range cmds {
-			if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			if out, err := runLinuxCmd(args[0], args[1:]...); err != nil {
 				return fmt.Errorf("%s 失败: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 			}
 		}
@@ -194,10 +212,10 @@ func platformEnable(addr string, prev *Values) error {
 			{"ProxyType", "1"},
 			{"httpProxy", proxyURL},
 			{"httpsProxy", proxyURL},
-			{"NoProxyFor", "localhost,127.0.0.1,::1"},
+			{"NoProxyFor", mergeKDENoProxy(prevState.KDENoProxy)},
 		}
 		for _, kv := range writes {
-			if out, err := exec.Command(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", kv[0], kv[1]).CombinedOutput(); err != nil {
+			if out, err := runLinuxCmd(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", kv[0], kv[1]); err != nil {
 				return fmt.Errorf("%s 失败: %w: %s", bin, err, strings.TrimSpace(string(out)))
 			}
 		}
@@ -206,6 +224,67 @@ func platformEnable(addr string, prev *Values) error {
 	default:
 		return ErrUnsupported
 	}
+}
+
+func platformRetarget(addr string, live, _ *Values) error {
+	return platformEnable(addr, live)
+}
+
+func mergeGnomeIgnoreHosts(existing string) string {
+	required := []string{"localhost", "127.0.0.0/8", "::1"}
+	seen := make(map[string]bool)
+	var items []string
+	add := func(s string) {
+		s = strings.TrimSpace(strings.Trim(s, "'\""))
+		if s == "" {
+			return
+		}
+		low := strings.ToLower(s)
+		if seen[low] {
+			return
+		}
+		seen[low] = true
+		items = append(items, s)
+	}
+	trimmed := strings.TrimSpace(existing)
+	if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		for _, part := range strings.Split(trimmed[1:len(trimmed)-1], ",") {
+			add(part)
+		}
+	}
+	for _, r := range required {
+		add(r)
+	}
+	quoted := make([]string, len(items))
+	for i, s := range items {
+		quoted[i] = "'" + strings.ReplaceAll(s, "'", "") + "'"
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
+func mergeKDENoProxy(existing string) string {
+	required := []string{"localhost", "127.0.0.1", "::1"}
+	seen := make(map[string]bool)
+	var items []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		low := strings.ToLower(s)
+		if seen[low] {
+			return
+		}
+		seen[low] = true
+		items = append(items, s)
+	}
+	for _, part := range strings.Split(existing, ",") {
+		add(part)
+	}
+	for _, r := range required {
+		add(r)
+	}
+	return strings.Join(items, ",")
 }
 
 func platformRestore(target *Values) error {
@@ -223,21 +302,21 @@ func platformRestore(target *Values) error {
 			mode = "none"
 		}
 		if st.HTTPHost != "" {
-			_ = exec.Command("gsettings", "set", "org.gnome.system.proxy.http", "host", st.HTTPHost).Run()
+			_, _ = runLinuxCmd("gsettings", "set", "org.gnome.system.proxy.http", "host", st.HTTPHost)
 		}
 		if st.HTTPPort > 0 {
-			_ = exec.Command("gsettings", "set", "org.gnome.system.proxy.http", "port", strconv.Itoa(st.HTTPPort)).Run()
+			_, _ = runLinuxCmd("gsettings", "set", "org.gnome.system.proxy.http", "port", strconv.Itoa(st.HTTPPort))
 		}
 		if st.HTTPSHost != "" {
-			_ = exec.Command("gsettings", "set", "org.gnome.system.proxy.https", "host", st.HTTPSHost).Run()
+			_, _ = runLinuxCmd("gsettings", "set", "org.gnome.system.proxy.https", "host", st.HTTPSHost)
 		}
 		if st.HTTPSPort > 0 {
-			_ = exec.Command("gsettings", "set", "org.gnome.system.proxy.https", "port", strconv.Itoa(st.HTTPSPort)).Run()
+			_, _ = runLinuxCmd("gsettings", "set", "org.gnome.system.proxy.https", "port", strconv.Itoa(st.HTTPSPort))
 		}
 		if st.IgnoreHosts != "" {
-			_ = exec.Command("gsettings", "set", "org.gnome.system.proxy", "ignore-hosts", st.IgnoreHosts).Run()
+			_, _ = runLinuxCmd("gsettings", "set", "org.gnome.system.proxy", "ignore-hosts", st.IgnoreHosts)
 		}
-		if out, err := exec.Command("gsettings", "set", "org.gnome.system.proxy", "mode", mode).CombinedOutput(); err != nil {
+		if out, err := runLinuxCmd("gsettings", "set", "org.gnome.system.proxy", "mode", mode); err != nil {
 			return fmt.Errorf("还原 GNOME 系统代理失败: %w: %s", err, strings.TrimSpace(string(out)))
 		}
 		return nil
@@ -250,10 +329,10 @@ func platformRestore(target *Values) error {
 		if ptype == "" {
 			ptype = "0"
 		}
-		_ = exec.Command(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", st.KDEHTTP).Run()
-		_ = exec.Command(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", st.KDEHTTPS).Run()
-		_ = exec.Command(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor", st.KDENoProxy).Run()
-		if out, err := exec.Command(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", ptype).CombinedOutput(); err != nil {
+		_, _ = runLinuxCmd(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", st.KDEHTTP)
+		_, _ = runLinuxCmd(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", st.KDEHTTPS)
+		_, _ = runLinuxCmd(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor", st.KDENoProxy)
+		if out, err := runLinuxCmd(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", ptype); err != nil {
 			return fmt.Errorf("还原 KDE 系统代理失败: %w: %s", err, strings.TrimSpace(string(out)))
 		}
 		notifyKDEReload()
@@ -265,7 +344,7 @@ func platformRestore(target *Values) error {
 
 func notifyKDEReload() {
 	if _, err := exec.LookPath("dbus-send"); err == nil {
-		_ = exec.Command("dbus-send", "--type=signal", "/KIO/Scheduler",
-			"org.kde.KIO.Scheduler.reparseConfiguration", "string:").Run()
+		_, _ = runLinuxCmd("dbus-send", "--type=signal", "/KIO/Scheduler",
+			"org.kde.KIO.Scheduler.reparseConfiguration", "string:")
 	}
 }

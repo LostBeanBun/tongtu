@@ -12,8 +12,16 @@ import (
 )
 
 func consoleAvailable() bool {
-	_, err := os.Stdout.Stat()
-	return err == nil
+	fi, err := os.Stdout.Stat()
+	if err != nil {
+		return false
+	}
+	// Finder / LaunchServices 拉起 .app 时 stdout/stderr 指向 /dev/null，此时应走原生弹窗；
+	// 终端 TTY 或脚本管道重定向则保持 CLI 输出，避免非交互命令弹出模态框卡住。
+	if devNull, err := os.Stat(os.DevNull); err == nil && os.SameFile(fi, devNull) {
+		return false
+	}
+	return true
 }
 
 func detachConsole() bool { return false }

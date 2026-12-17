@@ -23,7 +23,7 @@ func loginKeychainPath() string {
 func installedPlatform(ca *CA) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	args := []string{"find-certificate", "-a", "-Z", "-c", "Tongtu Local CA"}
+	args := []string{"find-certificate", "-a", "-Z", "-c", ca.CommonName()}
 	if kc := loginKeychainPath(); kc != "" {
 		args = append(args, kc)
 	}

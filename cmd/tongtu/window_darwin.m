@@ -10,6 +10,7 @@
 
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
+#include <stdatomic.h>
 #import "window_darwin.h"
 
 // 由 Go 导出（见 window_darwin.go）。
@@ -26,7 +27,7 @@ static void tt_hide_locked(BOOL animated);
 
 static NSWindow *gWindow;
 static NSView *gContent;            // 控件容器（flipped）；玻璃背景在这里面或者包着它
-static BOOL gUIReady;               // 主队列已接管 AppKit：对话框可以同步切主线程
+static _Atomic int gUIReady;        // 主队列已接管 AppKit：对话框可以同步切主线程
 static BOOL gHiding;                // 收起动画进行中：避免动画结束把刚打开的面板又关掉
 static BOOL gModal;                 // 原生对话框正在显示：失焦不要收起面板
 static NSTimeInterval gAutoHideAt; // 最近一次「点面板外面自动收起」的时间
@@ -192,7 +193,18 @@ static TTTarget *gTarget;
 static TTWindowDelegate *gDelegate;
 
 static NSString *tt_ns(const char *s) {
-	return s != NULL ? [NSString stringWithUTF8String:s] : @"";
+	if (s == NULL) {
+		return @"";
+	}
+	NSString *str = [NSString stringWithUTF8String:s];
+	if (str != nil) {
+		return str;
+	}
+	// 非法 UTF-8 字节序列兜底，防止返回 nil 赋值给 NSAlert / NSTextField 抛出 NSInvalidArgumentException
+	NSString *fallback = [[NSString alloc] initWithBytes:s
+	                                              length:strlen(s)
+	                                            encoding:NSISOLatin1StringEncoding];
+	return fallback ?: @"";
 }
 
 static NSTextField *tt_label(NSString *text, CGFloat size, NSColor *color, BOOL bold) {
@@ -584,11 +596,11 @@ void tt_ui_init(void) {
 		[NSApplication sharedApplication];
 		[NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 		tt_build();
-		gUIReady = YES;
+		atomic_store(&gUIReady, 1);
 	});
 }
 
-int tt_ui_ready(void) { return gUIReady ? 1 : 0; }
+int tt_ui_ready(void) { return atomic_load(&gUIReady) ? 1 : 0; }
 
 // 原生对话框：从任意 goroutine 同步切到主线程，等用户点完再返回。
 // 界面主循环没起来时 Go 侧不会走到这里（改用 osascript），所以 dispatch_sync 安全。

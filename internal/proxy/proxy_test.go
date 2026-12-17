@@ -427,3 +427,52 @@ func connectMITMResponse(t *testing.T, proxyAddr, target string) *http.Response 
 	must(t, err)
 	return resp
 }
+
+func TestProxyRejectsSelfLoop(t *testing.T) {
+	p := NewWithLookup(mustRules(t), failLookup(t, "不应走解析"), discardLog())
+	px := httptest.NewServer(p)
+	defer px.Close()
+
+	// 1. 浏览器直接访问代理端口（非代理表单 GET /）
+	resp, err := http.Get(px.URL + "/")
+	must(t, err)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("直访代理自身应返回 400，实际 %d", resp.StatusCode)
+	}
+
+	// 2. CONNECT 指向代理自身
+	conn, err := net.Dial("tcp", px.Listener.Addr().String())
+	must(t, err)
+	defer conn.Close()
+	addr := px.Listener.Addr().String()
+	fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", addr, addr)
+	status, err := bufio.NewReader(conn).ReadString('\n')
+	must(t, err)
+	if !strings.Contains(status, "508") {
+		t.Fatalf("CONNECT 代理自身应返回 508，实际 %q", status)
+	}
+}
+
+func TestCountingTransportPreservesNoBody(t *testing.T) {
+	var gotBody io.ReadCloser
+	tr := &countingTransport{
+		base: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			gotBody = req.Body
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		}),
+		c: &counters{},
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://example.com/", http.NoBody)
+	must(t, err)
+	resp, err := tr.RoundTrip(req)
+	must(t, err)
+	resp.Body.Close()
+	if gotBody != http.NoBody {
+		t.Fatalf("http.NoBody 不应被包装成 countingBody（会破坏连接池自动重试）")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

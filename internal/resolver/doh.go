@@ -111,7 +111,7 @@ type Resolver struct {
 	log    *slog.Logger
 	remote *remoteHosts
 	static map[string][]net.IP
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	cache  map[string]cacheEntry
 	neg    map[string]negativeEntry
 	order  []string // 端点故障转移顺序
@@ -143,7 +143,10 @@ func New(cfg Config, log *slog.Logger) *Resolver {
 	}
 	var remote *remoteHosts
 	if len(cfg.RemoteHosts) > 0 {
-		remote = newRemoteHosts(cfg.RemoteHosts, cfg.RemoteHostsTTL, &http.Client{Timeout: 15 * time.Second}, log)
+		remote = newRemoteHosts(cfg.RemoteHosts, cfg.RemoteHostsTTL, &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: &http.Transport{Proxy: nil},
+		}, log)
 	}
 	static := make(map[string][]net.IP, len(cfg.StaticHosts))
 	for h, raw := range cfg.StaticHosts {
@@ -152,8 +155,16 @@ func New(cfg Config, log *slog.Logger) *Resolver {
 		}
 	}
 	return &Resolver{
-		cfg:        cfg,
-		client:     &http.Client{Timeout: cfg.Timeout},
+		cfg: cfg,
+		client: &http.Client{
+			Timeout: cfg.Timeout,
+			Transport: &http.Transport{
+				Proxy:               nil, // DoH 必须直连，防止环境变量 HTTP_PROXY 指向自身造成死循环
+				MaxIdleConns:        64,
+				IdleConnTimeout:     90 * time.Second,
+				TLSHandshakeTimeout: 5 * time.Second,
+			},
+		},
 		log:        log,
 		remote:     remote,
 		static:     static,
@@ -513,8 +524,8 @@ func (r *Resolver) ResolveSet(ctx context.Context, hosts []string, workers int) 
 
 // Health 返回各 DoH 端点健康状态（按当前轮询顺序）。
 func (r *Resolver) Health() []Health {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	out := make([]Health, 0, len(r.order))
 	for _, ep := range r.order {
 		st := r.state[ep]
@@ -592,7 +603,6 @@ func (r *Resolver) query(ctx context.Context, endpoint, host, qtype string) ([]n
 	if err != nil {
 		return nil, 0, err
 	}
-	r.recordLatency(endpoint, time.Since(start))
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, 0, fmt.Errorf("HTTP %d", resp.StatusCode)
@@ -605,6 +615,7 @@ func (r *Resolver) query(ctx context.Context, endpoint, host, qtype string) ([]n
 	if err := json.Unmarshal(body, &msg); err != nil {
 		return nil, 0, fmt.Errorf("响应解析失败: %w", err)
 	}
+	r.recordLatency(endpoint, time.Since(start))
 	if msg.Status == dnsStatusNXDomain {
 		return nil, 0, fmt.Errorf("%w: %s", errNXDomain, host)
 	}
@@ -627,6 +638,9 @@ func (r *Resolver) query(ctx context.Context, endpoint, host, qtype string) ([]n
 		}
 		if rrType == rrTypeA {
 			ip = ip.To4()
+			if ip == nil {
+				continue
+			}
 		}
 		ips = append(ips, ip)
 		if ttl := time.Duration(a.TTL) * time.Second; ttl > 0 && (minTTL == 0 || ttl < minTTL) {
@@ -653,8 +667,8 @@ func (r *Resolver) queryBest(ctx context.Context, endpoint, host string) ([]net.
 }
 
 func (r *Resolver) fromCache(host string) ([]net.IP, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	e, ok := r.cache[host]
 	if !ok || !e.exp.After(time.Now()) {
 		return nil, false
@@ -926,8 +940,10 @@ func parseHosts(text string, out map[string][]net.IP) int {
 		if len(fields) < 2 {
 			continue
 		}
-		if addHostIP(out, fields[1], fields[0]) {
-			count++
+		for _, host := range fields[1:] {
+			if addHostIP(out, host, fields[0]) {
+				count++
+			}
 		}
 	}
 	return count

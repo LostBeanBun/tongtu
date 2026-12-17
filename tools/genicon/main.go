@@ -1,4 +1,4 @@
-// genicon 生成 internal/tray/icon.ico（圆角蓝底 + 白帆黄船的小帆船，16/32/48 三档尺寸）。
+// genicon 生成 internal/icon/icon.ico（圆角蓝底 + 白帆黄船的小帆船，16/32/48 三档尺寸）。
 package main
 
 import (
@@ -12,7 +12,7 @@ import (
 )
 
 func main() {
-	path := "internal/tray/icon.ico"
+	path := "internal/icon/icon.ico"
 	if len(os.Args) > 1 {
 		path = os.Args[1]
 	}

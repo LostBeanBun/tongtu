@@ -129,9 +129,8 @@ func plainRewrite(pr *httputil.ProxyRequest) {
 
 // mitmRewrite 补全无 SNI 反代的出站目标；Host 头保持客户端原样（不带端口）。
 func mitmRewrite(pr *httputil.ProxyRequest) {
-	if pr.Out.URL.Scheme == "" {
-		pr.Out.URL.Scheme = "https"
-	}
+	// MITM 隧道内必须强制出站 HTTPS，避免绝对 URI http:// 绕过无 SNI 拨号降级明文。
+	pr.Out.URL.Scheme = "https"
 	if pr.Out.URL.Host == "" {
 		pr.Out.URL.Host = pr.Out.Host
 	}
@@ -155,7 +154,7 @@ func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		}
 		hs = t.hosts.get(host)
 	}
-	if req.Body != nil {
+	if req.Body != nil && req.Body != http.NoBody {
 		b := &countingBody{rc: req.Body, n: &t.c.bytesOut}
 		if hs != nil {
 			b.host = &hs.bytesOut // 请求体 = 上传
@@ -163,7 +162,7 @@ func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		req.Body = b
 	}
 	resp, err := t.base.RoundTrip(req)
-	if resp != nil && resp.Body != nil {
+	if resp != nil && resp.Body != nil && resp.StatusCode != http.StatusSwitchingProtocols {
 		b := &countingBody{rc: resp.Body, n: &t.c.bytesIn}
 		if hs != nil {
 			b.host = &hs.bytesIn // 响应体 = 下载
@@ -199,14 +198,21 @@ func (p *Proxy) SetRules(rs *rules.Set) {
 	}
 }
 
+const proxyLoopHeader = "X-Tongtu-Proxy-Hop"
+
 // ServeHTTP 实现 http.Handler。
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.c.requests.Add(1)
-	if hs := p.hosts.get(requestHost(r)); hs != nil {
+	hs := p.hosts.get(requestHost(r))
+	if hs != nil {
 		hs.requests.Add(1)
 	}
 	if r.Method == http.MethodConnect {
-		p.handleConnect(w, r)
+		p.handleConnect(w, r, hs)
+		return
+	}
+	if r.Header.Get(proxyLoopHeader) != "" {
+		http.Error(w, "tongtu proxy: proxy loop detected", http.StatusLoopDetected)
 		return
 	}
 	if !r.URL.IsAbs() {
@@ -214,10 +220,60 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "tongtu proxy: 请求必须使用绝对 URI", http.StatusBadRequest)
 			return
 		}
+		if isSelfTarget(r.Context(), r.Host, "80") {
+			http.Error(w, "tongtu proxy: 不能直接把代理自身作为目标主机", http.StatusBadRequest)
+			return
+		}
 		r.URL.Scheme = "http"
 		r.URL.Host = r.Host
+	} else if isSelfTarget(r.Context(), r.URL.Host, defaultPortForScheme(r.URL.Scheme)) {
+		http.Error(w, "tongtu proxy: 不能将请求转发回代理自身", http.StatusLoopDetected)
+		return
 	}
+	r.Header.Set(proxyLoopHeader, "1")
 	p.rp.ServeHTTP(w, r)
+}
+
+func defaultPortForScheme(scheme string) string {
+	if strings.EqualFold(scheme, "https") {
+		return "443"
+	}
+	return "80"
+}
+
+func isSelfTarget(ctx context.Context, target, defaultPort string) bool {
+	if target == "" {
+		return false
+	}
+	la, ok := ctx.Value(http.LocalAddrContextKey).(net.Addr)
+	if !ok || la == nil {
+		return false
+	}
+	lHost, lPort, err := net.SplitHostPort(la.String())
+	if err != nil || lPort == "" {
+		return false
+	}
+	tHost, tPort, err := net.SplitHostPort(target)
+	if err != nil {
+		tHost, tPort = target, defaultPort
+	}
+	if tPort != lPort {
+		return false
+	}
+	tHost = strings.Trim(strings.ToLower(strings.TrimSpace(tHost)), "[]")
+	lHost = strings.Trim(strings.ToLower(strings.TrimSpace(lHost)), "[]")
+	if tHost == lHost {
+		return true
+	}
+	tIP := net.ParseIP(tHost)
+	lIP := net.ParseIP(lHost)
+	if tHost == "localhost" {
+		return lHost == "localhost" || (lIP != nil && (lIP.IsLoopback() || lIP.IsUnspecified()))
+	}
+	if tIP != nil && tIP.IsLoopback() && lIP != nil && (lIP.IsLoopback() || lIP.IsUnspecified()) {
+		return true
+	}
+	return false
 }
 
 func requestHost(r *http.Request) string {
@@ -227,7 +283,7 @@ func requestHost(r *http.Request) string {
 	return r.Host
 }
 
-func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
+func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request, hs *hostCounters) {
 	target := r.Host
 	if target == "" {
 		http.Error(w, "missing CONNECT target", http.StatusBadRequest)
@@ -236,8 +292,12 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if _, _, err := net.SplitHostPort(target); err != nil {
 		target = net.JoinHostPort(target, "443")
 	}
+	if isSelfTarget(r.Context(), target, "443") {
+		http.Error(w, "tongtu proxy: 不能 CONNECT 到代理自身", http.StatusLoopDetected)
+		return
+	}
 	if p.mitmMatch(stripPort(target)) {
-		p.handleMITMConnect(w, r, target)
+		p.handleMITMConnect(w, r, target, hs)
 		return
 	}
 	up, err := p.dialContext(r.Context(), "tcp", target)
@@ -252,7 +312,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "hijack unsupported", http.StatusInternalServerError)
 		return
 	}
-	client, _, err := hj.Hijack()
+	client, br, err := hj.Hijack()
 	if err != nil {
 		_ = up.Close()
 		return
@@ -262,8 +322,15 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		_ = up.Close()
 		return
 	}
+	var clientReader io.Reader = client
+	if br != nil && br.Reader != nil && br.Reader.Buffered() > 0 {
+		clientReader = io.MultiReader(br.Reader, client)
+	}
 	cc := &countingConn{Conn: up, in: &p.c.bytesIn, out: &p.c.bytesOut}
-	if hs := p.hosts.get(target); hs != nil {
+	if hs == nil {
+		hs = p.hosts.get(target)
+	}
+	if hs != nil {
 		cc.hostIn, cc.hostOut = &hs.bytesIn, &hs.bytesOut
 		hs.tunnels.Add(1)
 	}
@@ -276,12 +343,16 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		defer up.Close()
 		done := make(chan struct{}, 2)
 		go func() {
-			_, _ = io.Copy(up, client)
+			buf := p.bufPool.Get()
+			defer p.bufPool.Put(buf)
+			_, _ = io.CopyBuffer(up, clientReader, buf)
 			_ = up.Close()
 			done <- struct{}{}
 		}()
 		go func() {
-			_, _ = io.Copy(client, up)
+			buf := p.bufPool.Get()
+			defer p.bufPool.Put(buf)
+			_, _ = io.CopyBuffer(client, up, buf)
 			_ = client.Close()
 			done <- struct{}{}
 		}()
@@ -320,14 +391,15 @@ func dialRace(ctx context.Context, ips []net.IP, fn func(context.Context, net.IP
 		r := <-ch
 		if r.err == nil {
 			cancel()
-			remaining := len(ips) - idx - 1
-			go func(n int) {
-				for k := 0; k < n; k++ {
-					if rr := <-ch; rr.conn != nil {
-						_ = rr.conn.Close()
+			if remaining := len(ips) - idx - 1; remaining > 0 {
+				go func(n int) {
+					for k := 0; k < n; k++ {
+						if rr := <-ch; rr.conn != nil {
+							_ = rr.conn.Close()
+						}
 					}
-				}
-			}(remaining)
+				}(remaining)
+			}
 			return r.conn, r.ip, nil
 		}
 		if firstErr == nil {
@@ -428,11 +500,12 @@ func (p *Proxy) Warm(ctx context.Context, hosts []string, workers int) {
 			continue
 		}
 		if ctx.Err() != nil {
-			return
+			break
 		}
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
+			wg.Wait()
 			return
 		}
 		wg.Add(1)

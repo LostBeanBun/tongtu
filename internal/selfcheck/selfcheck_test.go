@@ -2,10 +2,12 @@ package selfcheck
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestVerdictWord(t *testing.T) {
@@ -169,5 +171,16 @@ func TestRunProbesEmpty(t *testing.T) {
 		return Row{}
 	}); rows != nil {
 		t.Errorf("空输入应返回 nil，实际 %+v", rows)
+	}
+}
+
+func TestShortErrPreservesValidUTF8(t *testing.T) {
+	long := errors.New(strings.Repeat("中文错误信息", 20))
+	got := shortErr(long)
+	if !utf8.ValidString(got) {
+		t.Fatalf("shortErr 截断破坏了 UTF-8 编码: %q", got)
+	}
+	if len([]rune(got)) != 49 { // 48 runes + '…'
+		t.Fatalf("期望 49 个字符（含省略号），实际 %d: %q", len([]rune(got)), got)
 	}
 }

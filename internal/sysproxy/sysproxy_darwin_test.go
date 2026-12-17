@@ -40,3 +40,23 @@ func TestPlatformRestoreReportsStateFailure(t *testing.T) {
 		t.Fatal("expected restore error")
 	}
 }
+
+func TestPlatformRetargetAppliesNewAddr(t *testing.T) {
+	old := runNetworksetup
+	t.Cleanup(func() { runNetworksetup = old })
+	var seen []string
+	runNetworksetup = func(args ...string) ([]byte, error) {
+		seen = append(seen, strings.Join(args, " "))
+		return nil, nil
+	}
+	live := &Values{Extra: []byte(`[{"service":"Wi-Fi","web_enabled":true,"web_server":"127.0.0.1","web_port":"19180","bypass":["localhost"]}]`)}
+	next := &Values{ProxyEnable: ptr(uint(1)), ProxyServer: ptr("127.0.0.1:19189"), Extra: live.Extra}
+	if err := platformRetarget("127.0.0.1:19189", live, next); err != nil {
+		t.Fatalf("platformRetarget failed: %v", err)
+	}
+	joined := strings.Join(seen, "\n")
+	if !strings.Contains(joined, "-setwebproxy Wi-Fi 127.0.0.1 19189") ||
+		!strings.Contains(joined, "-setsecurewebproxy Wi-Fi 127.0.0.1 19189") {
+		t.Fatalf("platformRetarget 未把新端口写入 networksetup:\n%s", joined)
+	}
+}

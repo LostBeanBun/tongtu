@@ -41,6 +41,7 @@ type Status struct {
 	WantSystemProxy bool              `json:"want_system_proxy"`
 	ProxyNote       string            `json:"proxy_note,omitempty"` // 系统代理没生效的原因（如被别的程序接管）
 	MITM            bool              `json:"mitm"`                 // 无 SNI 反代是否启用
+	WantMITM        bool              `json:"want_mitm"`            // 配置是否期望启用无 SNI 反代
 	MITMNote        string            `json:"mitm_note,omitempty"`  // 反代未启用的原因（启用时为空）
 	Paused          bool              `json:"paused"`               // 是否处于「一键暂停」（进程仍在，对外影响已撤回）
 	PauseUntil      int64             `json:"pause_until,omitempty"`
@@ -79,6 +80,7 @@ type App struct {
 	paused         *pauseState
 	pauseUntil     time.Time
 	pauseGen       int64
+	pauseTimer     *time.Timer
 	mu             sync.Mutex
 	ln             net.Listener
 	srv            *http.Server
@@ -218,6 +220,7 @@ func (a *App) Shutdown(ctx context.Context) error {
 	a.health.CheckedAt = time.Now()
 	a.pauseGen++
 	a.pauseUntil = time.Time{}
+	a.stopPauseTimerLocked()
 	a.paused = nil
 	a.mu.Unlock()
 	if cancel != nil {
@@ -248,8 +251,8 @@ func (a *App) Shutdown(ctx context.Context) error {
 func (a *App) SetMode(sys bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.ln == nil {
-		return fmt.Errorf("服务未启动")
+	if err := a.checkRunningLocked(); err != nil {
+		return err
 	}
 	a.wantSysProxy = sys
 	var errs []error
@@ -285,6 +288,7 @@ func (a *App) unpauseLocked(sys, mitm bool) {
 	}
 	if !a.paused.active() {
 		a.paused, a.pauseUntil = nil, time.Time{}
+		a.stopPauseTimerLocked()
 		a.pauseGen++
 	}
 }
@@ -294,8 +298,8 @@ func (a *App) unpauseLocked(sys, mitm bool) {
 func (a *App) SetMITM(on bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.ln == nil {
-		return fmt.Errorf("服务未启动")
+	if err := a.checkRunningLocked(); err != nil {
+		return err
 	}
 	if on == (a.mitmCa != nil) {
 		a.cfg.MITM.Enabled = on
@@ -331,12 +335,12 @@ func (a *App) SetServices(ids []string) error {
 	if err != nil {
 		return err
 	}
-	rs.AddPatterns(a.cfg.ProxyPatterns()) // 自定义站点不随服务组切换丢失
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.ln == nil {
-		return fmt.Errorf("服务未启动")
+	if err := a.checkRunningLocked(); err != nil {
+		return err
 	}
+	rs.AddPatterns(a.cfg.ProxyPatterns()) // 自定义站点不随服务组切换丢失
 	a.applyRulesLocked(rs, ids, a.cfg.Custom, a.cfg.MITM.Domains)
 	a.saveConfigLocked()
 	a.log.Info("加速服务已切换", "services", a.svcIDs)
@@ -403,6 +407,7 @@ func (a *App) stopAllLocked() error {
 	}
 	a.pauseGen++
 	a.pauseUntil = time.Time{}
+	a.stopPauseTimerLocked()
 	p := &pauseState{sys: a.sysOn && a.sysProxyHeld(), mitm: a.mitmCa != nil}
 	if !p.active() {
 		a.paused = nil
@@ -435,6 +440,7 @@ func (a *App) Resume() error { a.mu.Lock(); defer a.mu.Unlock(); return a.resume
 func (a *App) resumeLocked(trigger string) error {
 	a.pauseGen++
 	a.pauseUntil = time.Time{}
+	a.stopPauseTimerLocked()
 	if err := a.checkRunningLocked(); err != nil {
 		return err
 	}
@@ -574,7 +580,7 @@ func (a *App) SaveConfig() error {
 func (a *App) Status() Status {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	st := Status{Running: a.runningLocked(), SystemProxy: a.sysOn && a.sysProxyHeld(), WantSystemProxy: a.wantSysProxy, MITM: a.mitmCa != nil, MITMNote: a.mitmNote, Services: append([]string(nil), a.svcIDs...), Paused: a.paused.active(), DNS: a.res.Health(), DNSStats: a.res.Stats(), Health: a.health, Proxy: a.px.Snapshot()}
+	st := Status{Running: a.runningLocked(), SystemProxy: a.sysOn && a.sysProxyHeld(), WantSystemProxy: a.wantSysProxy, MITM: a.mitmCa != nil, WantMITM: a.cfg.MITM.Enabled, MITMNote: a.mitmNote, Services: append([]string(nil), a.svcIDs...), Paused: a.paused.active(), DNS: a.res.Health(), DNSStats: a.res.Stats(), Health: a.health, Proxy: a.px.Snapshot()}
 	if a.sysOn && !st.SystemProxy {
 		st.ProxyNote = proxyLossNote(sysLive())
 	}
@@ -814,12 +820,20 @@ func setPauseHooks(h func(*App) error, retry time.Duration) func() {
 	}
 }
 
+func (a *App) stopPauseTimerLocked() {
+	if a.pauseTimer != nil {
+		a.pauseTimer.Stop()
+		a.pauseTimer = nil
+	}
+}
+
 // PauseFor 暂停加速，并在 d 之后自动恢复；d <= 0 表示一直暂停到手动恢复（等同 StopAll）。
 func (a *App) armAutoResumeLocked(d time.Duration) {
+	a.stopPauseTimerLocked()
 	a.pauseGen++
 	gen := a.pauseGen
 	a.pauseUntil = time.Now().Add(d)
-	time.AfterFunc(d, func() { a.autoResume(gen) })
+	a.pauseTimer = time.AfterFunc(d, func() { a.autoResume(gen) })
 }
 
 func (a *App) PauseFor(d time.Duration) error {

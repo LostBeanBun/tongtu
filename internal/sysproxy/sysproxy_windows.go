@@ -86,6 +86,10 @@ func platformEnable(addr string, prev *Values) error {
 	return platformRestore(next)
 }
 
+func platformRetarget(_ string, _, next *Values) error {
+	return platformRestore(next)
+}
+
 func disableCorruptState() (Outcome, error) {
 	live, err := platformReadValues()
 	if err != nil {

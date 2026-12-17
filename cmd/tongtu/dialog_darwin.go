@@ -3,7 +3,6 @@
 package main
 
 /*
-#cgo darwin LDFLAGS: -framework Cocoa
 #include <stdlib.h>
 #include "window_darwin.h"
 */
@@ -60,8 +59,9 @@ func osascriptMessageBox(title, msg string, flags uint32) int32 {
 	yesNo := (flags & mbYesNo) == mbYesNo
 	t, m := escapeOSAScript(title), escapeOSAScript(msg)
 	if yesNo {
-		script := `display dialog "` + m + `" with title "` + t + `" buttons {"取消", "确定"} default button "确定"`
-		if err := exec.Command("osascript", "-e", script).Run(); err == nil {
+		script := `display dialog "` + m + `" with title "` + t + `" buttons {"取消", "确定"} default button "确定" cancel button "取消"`
+		out, err := exec.Command("osascript", "-e", script).CombinedOutput()
+		if err == nil && strings.Contains(string(out), "确定") {
 			return messageBoxYes
 		}
 		return 0

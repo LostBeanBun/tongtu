@@ -176,6 +176,10 @@ func (w *logWindow) recentText(n int) string {
 	w.mu.Lock()
 	lines := append([]logLine(nil), w.lines...)
 	w.mu.Unlock()
+	return formatRecentLines(lines, n)
+}
+
+func formatRecentLines(lines []logLine, n int) string {
 	if n > 0 && len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
@@ -237,11 +241,13 @@ func (w *logWindow) addLines(lines []logLine) {
 
 func (w *logWindow) renderAll() {
 	w.mu.Lock()
-	edit, text := w.edit, w.recentText(0)
+	edit := w.edit
+	lines := append([]logLine(nil), w.lines...)
 	w.mu.Unlock()
 	if edit == 0 {
 		return
 	}
+	text := formatRecentLines(lines, 0)
 	if text == "" {
 		text = uiEmptyHint + "\r\n"
 	} else {
@@ -254,8 +260,12 @@ func (w *logWindow) renderAll() {
 }
 
 func (w *logWindow) setStatus(st windowStatus) {
+	w.applyStatus(st, false)
+}
+
+func (w *logWindow) applyStatus(st windowStatus, force bool) {
 	w.mu.Lock()
-	if w.status.key() == st.key() {
+	if !force && w.status.key() == st.key() {
 		w.mu.Unlock()
 		return
 	}
@@ -364,12 +374,13 @@ func (w *logWindow) loop() {
 	w.mu.Lock()
 	w.err = err
 	dpi := w.dpi
+	st := w.status
 	w.mu.Unlock()
 	if err == nil {
 		w.applyFont(dpi)
 		w.layout()
 		w.renderAll()
-		w.setStatus(w.status)
+		w.applyStatus(st, true)
 	}
 	close(w.ready)
 	if err != nil {

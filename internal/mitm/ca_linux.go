@@ -55,9 +55,8 @@ func installPlatform(_ *CA, certPath string) error {
 	if !ok {
 		return fmt.Errorf("未找到受支持的 Linux 证书信任库（需手动安装 %s）", certPath)
 	}
-	script := fmt.Sprintf("cp %q %q && chmod 644 %q && %s",
-		certPath, store.certDest, store.certDest, strings.Join(store.updateCmd, " "))
-	if err := runPrivilegedShell(script); err != nil {
+	args := append([]string{certPath, store.certDest}, store.updateCmd...)
+	if err := runPrivilegedShell(`cp -- "$1" "$2" && chmod 644 -- "$2" && shift 2 && exec "$@"`, args...); err != nil {
 		return fmt.Errorf("安装系统根证书失败: %v\n  可手动执行: sudo cp %q %q && sudo %s",
 			err, certPath, store.certDest, strings.Join(store.updateCmd, " "))
 	}
@@ -70,33 +69,34 @@ func uninstallPlatform(_ *CA) error {
 	if !ok {
 		return nil
 	}
-	script := fmt.Sprintf("rm -f %q && %s", store.certDest, strings.Join(store.updateCmd, " "))
-	if err := runPrivilegedShell(script); err != nil {
+	args := append([]string{store.certDest}, store.updateCmd...)
+	if err := runPrivilegedShell(`rm -f -- "$1" && shift && exec "$@"`, args...); err != nil {
 		return fmt.Errorf("卸载系统根证书失败: %v", err)
 	}
 	syncNSSDB("", false)
 	return nil
 }
 
-func runPrivilegedShell(script string) error {
+func runPrivilegedShell(script string, args ...string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
+	shArgs := append([]string{"-c", script, "_"}, args...)
 	if os.Geteuid() == 0 {
-		out, err := exec.CommandContext(ctx, "sh", "-c", script).CombinedOutput()
+		out, err := exec.CommandContext(ctx, "sh", shArgs...).CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
 		}
 		return nil
 	}
 	if _, err := exec.LookPath("pkexec"); err == nil {
-		out, err := exec.CommandContext(ctx, "pkexec", "sh", "-c", script).CombinedOutput()
+		out, err := exec.CommandContext(ctx, "pkexec", append([]string{"sh"}, shArgs...)...).CombinedOutput()
 		if err == nil {
 			return nil
 		}
 		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
 	}
 	if _, err := exec.LookPath("sudo"); err == nil {
-		out, err := exec.CommandContext(ctx, "sudo", "-n", "sh", "-c", script).CombinedOutput()
+		out, err := exec.CommandContext(ctx, "sudo", append([]string{"-n", "sh"}, shArgs...)...).CombinedOutput()
 		if err == nil {
 			return nil
 		}

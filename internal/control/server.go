@@ -9,9 +9,19 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 	"tongtu/internal/app"
 )
+
+const controlHeader = "X-Tongtu-Control"
+
+var controlClient = &http.Client{
+	Timeout: 5 * time.Second,
+	Transport: &http.Transport{
+		Proxy: nil, // 直连回环控制端口，避免被 HTTP_PROXY 环境变量导回代理形成自环
+	},
+}
 
 // API 是控制端点背后的能力接口（由 app.App 实现）。
 type API interface {
@@ -48,7 +58,7 @@ func (s *Server) Start() error {
 	mux.HandleFunc("/status", allowMethod(http.MethodGet, s.handleStatus))
 	mux.HandleFunc("/mode", allowMethod(http.MethodPost, s.handleMode))
 	mux.HandleFunc("/shutdown", allowMethod(http.MethodPost, s.handleShutdown))
-	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	s.srv = &http.Server{Handler: guardLoopback(mux), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		if err := s.srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			s.log.Error("控制服务退出", "err", err)
@@ -71,6 +81,50 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// guardLoopback 防御浏览器 CSRF 与 DNS Rebinding：
+//   - 拒绝非回环 Host（防 DNS Rebinding 读取 /status）
+//   - 拒绝携带 Origin 或跨站 Sec-Fetch-Site 的浏览器请求
+//   - 对写操作（非 GET/HEAD）要求自定义头 X-Tongtu-Control（浏览器跨站简单请求无法携带）
+func guardLoopback(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackHost(r.Host) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if r.Header.Get("Origin") != "" {
+			http.Error(w, "cross-origin request forbidden", http.StatusForbidden)
+			return
+		}
+		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "none" && sfs != "same-origin" {
+			http.Error(w, "cross-site request forbidden", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if r.Header.Get(controlHeader) != "1" {
+				http.Error(w, "missing control header", http.StatusForbidden)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isLoopbackHost(hostport string) bool {
+	if hostport == "" {
+		return false
+	}
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // allowMethod 只放行指定 HTTP 方法，其余返回 405。
@@ -186,8 +240,8 @@ func Call(ctx context.Context, addr, path, method string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
+	req.Header.Set(controlHeader, "1")
+	resp, err := controlClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

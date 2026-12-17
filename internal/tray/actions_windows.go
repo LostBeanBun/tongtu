@@ -18,11 +18,20 @@ var (
 func openPath(path string) error {
 	cmd := exec.Command("cmd", "/c", "start", "", path)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 func openInNotepad(path string) error {
-	return exec.Command("notepad.exe", path).Start()
+	cmd := exec.Command("notepad.exe", path)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // EnsureCert 确保根证书已安装；未安装时先询问用户。托盘菜单与窗口/面板的

@@ -11,16 +11,8 @@ import (
 )
 
 func TestGuardTokenRoundTrip(t *testing.T) {
-	path := guardStatePath()
-	old, readErr := os.ReadFile(path)
-	defer func() {
-		if readErr == nil {
-			_ = os.WriteFile(path, old, 0o644)
-			return
-		}
-		_ = os.Remove(path)
-	}()
-	_ = os.Remove(path)
+	t.Setenv("APPDATA", t.TempDir())
+	ensureGuardDir(t)
 	token := claimGuard()
 	check(t, !(token == ""), "claimGuard 应返回令牌")
 	length := len(token)
@@ -102,19 +94,6 @@ func TestGuardLogPathInDataDir(t *testing.T) {
 	}
 }
 
-func stashGuardState(t *testing.T) func() {
-	t.Helper()
-	path := guardStatePath()
-	old, err := os.ReadFile(path)
-	return func() {
-		if err == nil {
-			_ = os.WriteFile(path, old, 0o644)
-			return
-		}
-		_ = os.Remove(path)
-	}
-}
-
 func writeGuardState(t *testing.T, gi guardInfo) {
 	t.Helper()
 	data, err := json.Marshal(gi)
@@ -136,8 +115,8 @@ func setGuardToken(t *testing.T, token string) func() {
 }
 
 func TestRecycleStaleGuard(t *testing.T) {
-	restore := stashGuardState(t)
-	defer restore()
+	t.Setenv("APPDATA", t.TempDir())
+	ensureGuardDir(t)
 	writeGuardState(t, guardInfo{PID: 1 << 30, Token: "stale", At: time.Now()})
 	if !recycleStaleGuard() {
 		t.Error("主人已退出的陈旧令牌应被回收")
@@ -163,8 +142,8 @@ func TestRecycleStaleGuard(t *testing.T) {
 }
 
 func TestReleaseGuardOnlyOwnToken(t *testing.T) {
-	restore := stashGuardState(t)
-	defer restore()
+	t.Setenv("APPDATA", t.TempDir())
+	ensureGuardDir(t)
 	restoreToken := setGuardToken(t, "own-token")
 	defer restoreToken()
 	setGuardToken(t, "own-token")
@@ -233,9 +212,8 @@ func ensureGuardDir(t *testing.T) {
 }
 
 func TestFinishGuardCleanupKeepsRunOnceWhileStateHeld(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
 	ensureGuardDir(t)
-	restore := stashGuardState(t)
-	defer restore()
 	writeGuardState(t, guardInfo{PID: 1, Token: "t", At: time.Now()})
 	oldActive := stateActive
 	stateActive = func() bool { return true }
@@ -252,9 +230,8 @@ func TestFinishGuardCleanupKeepsRunOnceWhileStateHeld(t *testing.T) {
 }
 
 func TestFinishGuardCleanupClearsWhenStateGone(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
 	ensureGuardDir(t)
-	restore := stashGuardState(t)
-	defer restore()
 	writeGuardState(t, guardInfo{PID: 1, Token: "t", At: time.Now()})
 	oldActive := stateActive
 	stateActive = func() bool { return false }

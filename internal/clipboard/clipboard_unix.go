@@ -3,12 +3,15 @@
 package clipboard
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // Copy 把文本写入系统剪贴板（macOS 走 pbcopy，Linux 依次探测 wl-copy / xclip / xsel）。
@@ -51,8 +54,18 @@ func Copy(text string) error {
 }
 
 func runClipboardCmd(name string, args []string, text string) error {
-	cmd := exec.Command(name, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdin = strings.NewReader(text)
+	// xclip 会派生后台进程持有 X11 剪贴板选区并继承 stdout/stderr 管道，
+	// 用 CombinedOutput 会一直阻塞等待 EOF；因此对 xclip 不接管道，直接 Run。
+	if filepath.Base(name) == "xclip" {
+		if err := cmd.Run(); err != nil {
+			return fmt.Errorf("%s 写入剪贴板失败: %w", name, err)
+		}
+		return nil
+	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.TrimSpace(string(out))

@@ -173,7 +173,7 @@ func TestContractOutboundHosts(t *testing.T) {
 			}
 			return nil
 		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		if strings.HasPrefix(d.Name(), ".") || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
 		f, perr := parser.ParseFile(fset, path, nil, 0)

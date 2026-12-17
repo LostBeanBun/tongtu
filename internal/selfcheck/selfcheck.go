@@ -152,7 +152,18 @@ func (p *Prober) Run(ctx context.Context, hosts []string) []Row {
 	if workers <= 0 {
 		workers = defaultProbeWorkers
 	}
-	return runProbes(ctx, hosts, workers, p.probe)
+	directClient := httpsClient(nil)
+	defer directClient.CloseIdleConnections()
+	var proxyClient *http.Client
+	if p.ProxyUp {
+		if u, err := url.Parse("http://" + p.Listen); err == nil {
+			proxyClient = httpsClient(http.ProxyURL(u))
+			defer proxyClient.CloseIdleConnections()
+		}
+	}
+	return runProbes(ctx, hosts, workers, func(c context.Context, host string) Row {
+		return p.probeWithClients(c, host, directClient, proxyClient)
+	})
 }
 
 // runProbes 有界并发执行 probe，并把结果按原顺序拼回。
@@ -202,7 +213,7 @@ schedule:
 	return out
 }
 
-func (p *Prober) probe(ctx context.Context, host string) Row {
+func (p *Prober) probeWithClients(ctx context.Context, host string, directClient, proxyClient *http.Client) Row {
 	timeout := p.Timeout
 	if timeout <= 0 {
 		timeout = 20 * time.Second
@@ -231,14 +242,21 @@ func (p *Prober) probe(ctx context.Context, host string) Row {
 	} else {
 		r.TCP = "不可达"
 	}
-	if s, err := httpsDirect(ctx, host); err != nil {
+	if s, err := doHTTPS(ctx, directClient, host); err != nil {
 		r.Direct = "失败: " + shortErr(err)
 	} else {
 		r.DirectOK, r.Direct = true, s
 	}
 	if p.ProxyUp {
 		r.ProxyTested = true
-		if s, err := httpsViaProxy(ctx, p.Listen, host); err != nil {
+		var s string
+		var err error
+		if proxyClient != nil {
+			s, err = doHTTPS(ctx, proxyClient, host)
+		} else {
+			s, err = httpsViaProxy(ctx, p.Listen, host)
+		}
+		if err != nil {
 			r.Proxy = "失败: " + shortErr(err)
 		} else {
 			r.ProxyOK, r.Proxy = true, s
@@ -267,17 +285,14 @@ func mitmMark(mitmOn bool, patterns []string, host string) string {
 	return "–"
 }
 
-func httpsDirect(ctx context.Context, host string) (string, error) {
-	// Proxy 为 nil：绕开系统代理与本地代理，看真实直连结果
-	return doHTTPS(ctx, httpsClient(nil), host)
-}
-
 func httpsViaProxy(ctx context.Context, proxyAddr, host string) (string, error) {
 	u, err := url.Parse("http://" + proxyAddr)
 	if err != nil {
 		return "", err
 	}
-	return doHTTPS(ctx, httpsClient(http.ProxyURL(u)), host)
+	c := httpsClient(http.ProxyURL(u))
+	defer c.CloseIdleConnections()
+	return doHTTPS(ctx, c, host)
 }
 
 func httpsClient(proxy func(*http.Request) (*url.URL, error)) *http.Client {
@@ -309,8 +324,9 @@ func doHTTPS(ctx context.Context, client *http.Client, host string) (string, err
 
 func shortErr(err error) string {
 	s := strings.ReplaceAll(err.Error(), "\n", " ")
-	if len(s) > 48 {
-		s = s[:48] + "…"
+	runes := []rune(s)
+	if len(runes) > 48 {
+		return string(runes[:48]) + "…"
 	}
 	return s
 }

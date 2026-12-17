@@ -30,7 +30,7 @@ const maxTrackedHosts = 2000
 const topHostsInSnapshot = 10
 
 type hostTable struct {
-	mu  sync.Mutex
+	mu  sync.RWMutex
 	m   map[string]*hostCounters
 	max int
 }
@@ -48,6 +48,12 @@ func (t *hostTable) get(hostport string) *hostCounters {
 	if host == "" {
 		return nil
 	}
+	t.mu.RLock()
+	if c, ok := t.m[host]; ok {
+		t.mu.RUnlock()
+		return c
+	}
+	t.mu.RUnlock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if c, ok := t.m[host]; ok {
@@ -76,7 +82,7 @@ func (t *hostTable) top(n int) []HostStat {
 	if t == nil {
 		return nil
 	}
-	t.mu.Lock()
+	t.mu.RLock()
 	out := make([]HostStat, 0, len(t.m))
 	for host, c := range t.m {
 		out = append(out, HostStat{
@@ -87,7 +93,7 @@ func (t *hostTable) top(n int) []HostStat {
 			BytesOut: c.bytesOut.Load(),
 		})
 	}
-	t.mu.Unlock()
+	t.mu.RUnlock()
 	sort.Slice(out, func(i, j int) bool {
 		ti := out[i].BytesIn + out[i].BytesOut
 		tj := out[j].BytesIn + out[j].BytesOut

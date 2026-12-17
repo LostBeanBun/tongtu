@@ -16,7 +16,31 @@ import (
 )
 
 // opMu 串行化「读原始设置 → 改动 → 落盘」这些多步操作，避免并发把状态文件写乱。
-var opMu sync.Mutex
+var (
+	opMu       sync.Mutex
+	liveCache  *Values
+	liveCached time.Time
+)
+
+const liveCacheTTL = 5 * time.Second
+
+func readLiveCachedLocked() (*Values, error) {
+	if liveCache != nil && time.Since(liveCached) < liveCacheTTL {
+		return liveCache, nil
+	}
+	v, err := platformReadValues()
+	if err != nil {
+		return nil, err
+	}
+	liveCache = v
+	liveCached = time.Now()
+	return v, nil
+}
+
+func invalidateLiveCacheLocked() {
+	liveCache = nil
+	liveCached = time.Time{}
+}
 
 // StatePath 返回崩溃恢复状态文件路径。
 func StatePath() string {
@@ -29,11 +53,11 @@ func Active() bool {
 	return err == nil
 }
 
-// LiveState 返回系统代理的实时状态。
+// LiveState 返回系统代理的实时状态（短 TTL 缓存，避免高频轮询反复拉起系统命令）。
 func LiveState() (*Values, error) {
 	opMu.Lock()
 	defer opMu.Unlock()
-	return platformReadValues()
+	return readLiveCachedLocked()
 }
 
 // Held 报告系统代理当前是否仍指向 addr。
@@ -43,7 +67,7 @@ func Held(addr string) (bool, error) {
 	}
 	opMu.Lock()
 	defer opMu.Unlock()
-	live, err := platformReadValues()
+	live, err := readLiveCachedLocked()
 	if err != nil {
 		return false, err
 	}
@@ -60,6 +84,7 @@ func heldIn(v *Values, addr string) bool {
 func Enable(addr string) (*Values, error) {
 	opMu.Lock()
 	defer opMu.Unlock()
+	invalidateLiveCacheLocked()
 	prev, err := platformReadValues()
 	if err != nil {
 		return nil, err
@@ -88,6 +113,7 @@ func Enable(addr string) (*Values, error) {
 func Disable(saved *Values, heldAddr string) (Outcome, error) {
 	opMu.Lock()
 	defer opMu.Unlock()
+	invalidateLiveCacheLocked()
 	st, serr := readState(StatePath())
 	if saved == nil {
 		switch {
@@ -141,6 +167,7 @@ func planDisable(st *stateFile, saved *Values, heldAddr string, live *Values, li
 func Retarget(addr string) (bool, error) {
 	opMu.Lock()
 	defer opMu.Unlock()
+	invalidateLiveCacheLocked()
 	if addr == "" {
 		return false, nil
 	}
@@ -167,7 +194,7 @@ func Retarget(addr string) (bool, error) {
 	if err := writeState(StatePath(), *st); err != nil {
 		return false, fmt.Errorf("更新代理状态文件失败: %w", err)
 	}
-	if err := platformRestore(next); err != nil {
+	if err := platformRetarget(addr, live, next); err != nil {
 		st.Addr, st.SavedAt = oldAddr, oldSavedAt
 		_ = writeState(StatePath(), *st)
 		_ = platformRestore(live)

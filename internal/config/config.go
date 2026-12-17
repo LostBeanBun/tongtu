@@ -139,9 +139,7 @@ func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			if e := EnsureDir(); e == nil {
-				_ = Save(path, cfg)
-			}
+			_ = Save(path, cfg)
 			return cfg, nil
 		}
 		return nil, err
@@ -161,9 +159,7 @@ func Load(path string) (*Config, error) {
 		migrate(cfg, from)
 		cfg.Version = CurrentVersion
 		cfg.UpgradedFrom = from
-		if e := EnsureDir(); e == nil {
-			_ = Save(path, cfg)
-		}
+		_ = Save(path, cfg)
 	} else if fileCfg.Version > CurrentVersion {
 		return nil, fmt.Errorf("配置 %s 的版本 %d 高于当前程序支持的 %d，请升级通途后再运行",
 			path, fileCfg.Version, CurrentVersion)
@@ -179,8 +175,6 @@ func Load(path string) (*Config, error) {
 }
 
 func migrate(cfg *Config, from int) {
-	if from < 5 {
-	}
 	if from < 4 {
 		for i, ep := range cfg.DNS.Endpoints {
 			if strings.EqualFold(strings.TrimSpace(ep), "https://223.5.5.5/dns-query") {

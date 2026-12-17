@@ -340,13 +340,14 @@ func (h *windowHandler) WithAttrs(as []slog.Attr) slog.Handler {
 		return h
 	}
 	c := *h
+	c.attrs = append([]slog.Attr(nil), h.attrs...)
 	if h.prefix != "" {
 		for _, a := range as {
 			a.Key = h.prefix + a.Key
 			c.attrs = append(c.attrs, a)
 		}
 	} else {
-		c.attrs = append(append([]slog.Attr(nil), h.attrs...), as...)
+		c.attrs = append(c.attrs, as...)
 	}
 	return &c
 }

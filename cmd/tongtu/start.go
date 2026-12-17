@@ -171,6 +171,7 @@ var startCmd = &cobra.Command{
 		}
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		defer signal.Stop(sig)
 		shutdown := func() error {
 			if !flagNoTray {
 				tray.Exit()
@@ -224,6 +225,7 @@ var startCmd = &cobra.Command{
 			}, toggleWindow, showWindow, func() {
 				checkUpdateDialog(log)
 			})
+			signalQuit()
 			return <-shutdownErr
 		}
 		if hasLogWindow && !flagHidden {
@@ -331,7 +333,7 @@ func windowStatusOf(a *app.App, cfg *config.Config) windowStatus {
 	st := a.Status()
 	level := statusLevel(st.Running,
 		modeWish{st.WantSystemProxy, st.SystemProxy},
-		modeWish{cfg.MITM.Enabled, st.MITM})
+		modeWish{st.WantMITM, st.MITM})
 	state := "运行中"
 	switch {
 	case st.Paused:

@@ -36,7 +36,7 @@ type CA struct {
 	cert      *x509.Certificate
 	key       *ecdsa.PrivateKey
 	pem       []byte
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	leafs     map[string]*tls.Certificate
 	leafOrder []string // 叶证书的签发顺序，缓存满时淘汰最旧的一条
 }
@@ -141,11 +141,13 @@ func (ca *CA) Leaf(host string) (*tls.Certificate, error) {
 	if host == "" {
 		return nil, fmt.Errorf("空主机名")
 	}
-	ca.mu.Lock()
-	defer ca.mu.Unlock()
+	ca.mu.RLock()
 	if c, ok := ca.leafs[host]; ok {
+		ca.mu.RUnlock()
 		return c, nil
 	}
+	ca.mu.RUnlock()
+
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -168,9 +170,16 @@ func (ca *CA) Leaf(host string) (*tls.Certificate, error) {
 	if err != nil {
 		return nil, fmt.Errorf("为 %s 签发证书失败: %w", host, err)
 	}
+	parsed, _ := x509.ParseCertificate(der)
 	leaf := &tls.Certificate{
 		Certificate: [][]byte{der, ca.cert.Raw},
 		PrivateKey:  key,
+		Leaf:        parsed,
+	}
+	ca.mu.Lock()
+	defer ca.mu.Unlock()
+	if c, ok := ca.leafs[host]; ok {
+		return c, nil
 	}
 	ca.rememberLeafLocked(host, leaf)
 	return leaf, nil
@@ -200,6 +209,14 @@ func (ca *CA) rememberLeafLocked(host string, leaf *tls.Certificate) {
 
 // PEM 返回 CA 证书 PEM 内容。
 func (ca *CA) PEM() []byte { return ca.pem }
+
+// CommonName 返回 CA 证书的 CommonName（用于系统钥匙串查询）。
+func (ca *CA) CommonName() string {
+	if ca != nil && ca.cert != nil && ca.cert.Subject.CommonName != "" {
+		return ca.cert.Subject.CommonName
+	}
+	return "Tongtu Local Root CA"
+}
 
 // Thumbprint 返回 CA 证书的 SHA1 指纹（大写十六进制，certutil 查询用）。
 func (ca *CA) Thumbprint() string {

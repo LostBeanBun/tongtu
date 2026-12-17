@@ -761,3 +761,14 @@ func check(t *testing.T, ok bool, msg ...any) {
 		t.Fatal(msg...)
 	}
 }
+
+func TestParseHostsSupportsMultipleAliases(t *testing.T) {
+	out := make(map[string][]net.IP)
+	n := parseHosts("140.82.112.3 github.com www.github.com # comment\n", out)
+	if n != 2 {
+		t.Fatalf("期望解析 2 个主机别名，实际 %d: %+v", n, out)
+	}
+	if len(out["github.com"]) != 1 || len(out["www.github.com"]) != 1 {
+		t.Fatalf("多别名 hosts 行解析异常: %+v", out)
+	}
+}

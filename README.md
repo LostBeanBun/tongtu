@@ -36,7 +36,7 @@
 
 ## 本地构建与测试
 
-环境要求：**Go 1.21+**。
+环境要求：**Go 1.27+**（见 [go.mod](go.mod)）。
 
 ```powershell
 # Windows 构建（输出 dist\tongtu.exe，自动读取 VERSION）

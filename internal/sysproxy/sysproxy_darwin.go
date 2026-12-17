@@ -3,12 +3,14 @@
 package sysproxy
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 type darwinServiceState struct {
@@ -25,7 +27,9 @@ type darwinServiceState struct {
 var darwinRequiredBypass = []string{"localhost", "127.0.0.1", "::1"}
 
 var runNetworksetup = func(args ...string) ([]byte, error) {
-	return exec.Command("networksetup", args...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "networksetup", args...).CombinedOutput()
 }
 
 func listDarwinServices() ([]string, error) {
@@ -189,6 +193,10 @@ func platformEnable(addr string, prev *Values) error {
 		return errors.New("未能完整接管所有 macOS 网络服务")
 	}
 	return nil
+}
+
+func platformRetarget(addr string, live, _ *Values) error {
+	return platformEnable(addr, live)
 }
 
 func platformRestore(target *Values) error {

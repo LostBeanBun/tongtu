@@ -97,6 +97,13 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: 静态检查与测试（原生平台）
+        if: (matrix.goos == 'darwin' && matrix.goarch == 'arm64') || (matrix.goos == 'linux' && matrix.goarch == 'amd64')
+        shell: bash
+        run: |
+          go vet ./...
+          go test ./... -count=1 -timeout 10m
+
       - name: 编译与打包
         shell: bash
         run: |
@@ -104,9 +111,7 @@ jobs:
           asset="tongtu-${ver}-${{ matrix.goos }}-${{ matrix.goarch }}"
           GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} CGO_ENABLED=${{ matrix.cgo }} \
             OUTPUT="dist/tongtu" ./build.sh
-          if [ "${{ matrix.goos }}" = "darwin" ]; then
-            tar -C dist -czf "dist/${asset}.tar.gz" Tongtu.app
-          else
+          if [ "${{ matrix.goos }}" != "darwin" ]; then
             tar -C dist -czf "dist/${asset}.tar.gz" tongtu
           fi
 

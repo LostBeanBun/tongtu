@@ -110,3 +110,37 @@ func hostPort(t *testing.T, raw string) string {
 	}
 	return u.Host
 }
+
+func TestGuardLoopbackBlocksCSRFAndDNSRebinding(t *testing.T) {
+	okHandler := guardLoopback(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	cases := []struct {
+		name    string
+		method  string
+		host    string
+		headers map[string]string
+		want    int
+	}{
+		{"正常 GET /status", http.MethodGet, "127.0.0.1:19181", nil, http.StatusOK},
+		{"正常 POST 带控制头", http.MethodPost, "127.0.0.1:19181", map[string]string{controlHeader: "1"}, http.StatusOK},
+		{"拒绝 DNS Rebinding 非回环 Host", http.MethodGet, "evil.example:19181", nil, http.StatusForbidden},
+		{"拒绝带 Origin 跨站请求", http.MethodPost, "127.0.0.1:19181", map[string]string{"Origin": "https://evil.example", controlHeader: "1"}, http.StatusForbidden},
+		{"拒绝跨站 Sec-Fetch-Site", http.MethodGet, "127.0.0.1:19181", map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
+		{"拒绝无控制头的 POST CSRF", http.MethodPost, "127.0.0.1:19181", nil, http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "http://127.0.0.1:19181/shutdown", nil)
+			req.Host = tc.host
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			rr := httptest.NewRecorder()
+			okHandler.ServeHTTP(rr, req)
+			if rr.Code != tc.want {
+				t.Fatalf("status = %d, want %d", rr.Code, tc.want)
+			}
+		})
+	}
+}

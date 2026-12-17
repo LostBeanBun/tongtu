@@ -3,14 +3,15 @@
 package autostart
 
 import (
+	"context"
 	"encoding/xml"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -21,7 +22,9 @@ const (
 )
 
 var runLaunchctl = func(args ...string) ([]byte, error) {
-	return exec.Command("launchctl", args...).CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "launchctl", args...).CombinedOutput()
 }
 
 // EnableRun 由 autostart_unix.go 统一实现，这里提供 LaunchAgent 钩子。
@@ -46,7 +49,7 @@ func removeEntry(path, label string) error {
 	if err := removeIfExists(path); err != nil {
 		return err
 	}
-	_, _ = runLaunchctl("bootout", launchDomain(), label)
+	_, _ = runLaunchctl("bootout", launchDomain()+"/"+label)
 	return nil
 }
 
@@ -89,10 +92,9 @@ func writePlist(path, label string, args []string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	_, _ = runLaunchctl("bootout", launchDomain(), label)
-	if out, err := runLaunchctl("bootstrap", launchDomain(), path); err != nil {
-		return fmt.Errorf("加载 LaunchAgent %s 失败: %w: %s", label, err, strings.TrimSpace(string(out)))
-	}
+	// 不在此处调用 launchctl bootstrap：LaunchAgents 中的 RunAtLoad=true 条目
+	// 会在下次用户登录时由 launchd 自动加载；立刻 bootstrap 会马上重复拉起
+	// 第二个主实例（agent）或立即执行 __recover 把自己清掉（recover）。
 	return nil
 }
 
