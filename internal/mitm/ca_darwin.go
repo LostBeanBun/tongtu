@@ -50,8 +50,9 @@ func installPlatform(_ *CA, certPath string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
+	// 不传 -d（管理员域），真正安装到当前用户的登录钥匙串信任设置中。
 	out, err := exec.CommandContext(ctx, "security", "add-trusted-cert",
-		"-d", "-r", "trustRoot", "-k", kc, certPath).CombinedOutput()
+		"-r", "trustRoot", "-k", kc, certPath).CombinedOutput()
 	if ctx.Err() == context.DeadlineExceeded {
 		return fmt.Errorf("安装证书超时：请在 macOS 授权弹窗中输入密码或使用触控 ID 确认；也可手动双击 %s 导入钥匙串并设为「始终信任」", certPath)
 	}
@@ -61,14 +62,30 @@ func installPlatform(_ *CA, certPath string) error {
 	return nil
 }
 
-func uninstallPlatform(ca *CA) error {
-	kc := loginKeychainPath()
-	args := []string{"delete-certificate", "-Z", ca.Thumbprint()}
+func certPresentInLoginKeychain(ctx context.Context, ca *CA, kc string) bool {
+	args := []string{"find-certificate", "-a", "-Z", "-c", ca.CommonName()}
 	if kc != "" {
 		args = append(args, kc)
 	}
+	out, err := exec.CommandContext(ctx, "security", args...).CombinedOutput()
+	if err != nil {
+		return false
+	}
+	return strings.Contains(strings.ToUpper(string(out)), ca.Thumbprint())
+}
+
+func uninstallPlatform(ca *CA) error {
+	kc := loginKeychainPath()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	if !certPresentInLoginKeychain(ctx, ca, kc) {
+		return nil
+	}
+	// -t 一并移除当前用户针对该证书的信任设置。
+	args := []string{"delete-certificate", "-t", "-Z", ca.Thumbprint()}
+	if kc != "" {
+		args = append(args, kc)
+	}
 	out, err := exec.CommandContext(ctx, "security", args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("security delete-certificate 失败: %v: %s", err, strings.TrimSpace(string(out)))

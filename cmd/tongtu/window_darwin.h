@@ -29,6 +29,7 @@ enum {
 };
 
 void tt_ui_init(void);
+void tt_ui_close(void);
 void tt_ui_show(void);
 void tt_ui_toggle(void);
 void tt_ui_toggle_at_status(void);

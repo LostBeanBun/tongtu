@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -133,8 +134,40 @@ func (p *Proxy) handleMITMConnect(w http.ResponseWriter, r *http.Request, target
 	p.c.active.Add(1)
 	go func() {
 		defer p.c.active.Add(-1)
-		p.serveMITMStream(client, br.Reader, port, hs)
+		p.serveMITMOrPassthrough(client, br, target, port, hs)
 	}()
+}
+
+// serveMITMOrPassthrough 窥探 CONNECT 隧道首 2 字节：
+// 若为 TLS ClientHello（0x16 0x03），进入无 SNI 本地解密；否则（如 github.com:22 SSH 等非 TLS 协议）
+// 平滑回落为普通透传隧道，避免误拦截非 HTTPS 流量。
+func (p *Proxy) serveMITMOrPassthrough(client net.Conn, br *bufio.ReadWriter, target, defaultPort string, hs *hostCounters) {
+	var r *bufio.Reader
+	if br != nil && br.Reader != nil {
+		r = br.Reader
+	} else {
+		r = bufio.NewReader(client)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(15 * time.Second))
+	hdr, err := r.Peek(2)
+	_ = client.SetReadDeadline(time.Time{})
+	if err == nil && len(hdr) == 2 && !(hdr[0] == 0x16 && hdr[1] == 0x03) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		up, derr := p.dialContext(ctx, "tcp", target)
+		cancel()
+		if derr != nil {
+			p.log.Debug("非 TLS 流量回落透传拨号失败", "target", target, "err", derr)
+			_ = client.Close()
+			return
+		}
+		cc := &countingConn{Conn: up, in: &p.c.bytesIn, out: &p.c.bytesOut}
+		if hs != nil {
+			cc.hostIn, cc.hostOut = &hs.bytesIn, &hs.bytesOut
+		}
+		p.relayTunnel(client, r, cc)
+		return
+	}
+	p.serveMITMStream(client, r, defaultPort, hs)
 }
 
 func (p *Proxy) serveMITMStream(client net.Conn, br *bufio.Reader, defaultPort string, hs *hostCounters) {
@@ -197,7 +230,7 @@ func (p *Proxy) tlsServerConfig() *tls.Config {
 }
 
 func (p *Proxy) serveOneConn(conn net.Conn, handler http.Handler) {
-	l := &singleConnListener{conn: conn, addr: conn.RemoteAddr(), done: make(chan struct{})}
+	l := &singleConnListener{conn: conn, addr: conn.LocalAddr(), done: make(chan struct{})}
 	_ = (&http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 30 * time.Second,
@@ -237,12 +270,16 @@ func (p *Proxy) dialOneNoSNI(cctx context.Context, network, port string, ip net.
 	if derr != nil {
 		return nil, derr
 	}
-	tc := tls.Client(raw, &tls.Config{
+	tlsCfg := &tls.Config{
 		ServerName:         "",
-		InsecureSkipVerify: true, // 无法在无 SNI 下校验证书；对浏览器的正确性由本地 MITM 证书保证
+		InsecureSkipVerify: true, // 无 SNI 时无法按主机名匹配 SAN，但仍须在 VerifyConnection 中校验受信任证书链与有效期
 		NextProtos:         []string{"http/1.1"},
 		MinVersion:         tls.VersionTLS12,
-	})
+	}
+	if !p.skipUpstreamVerify {
+		tlsCfg.VerifyConnection = p.verifyNoSNIUpstream
+	}
+	tc := tls.Client(raw, tlsCfg)
 	hctx, cancel := context.WithTimeout(cctx, 8*time.Second)
 	defer cancel()
 	if herr := tc.HandshakeContext(hctx); herr != nil {
@@ -250,6 +287,28 @@ func (p *Proxy) dialOneNoSNI(cctx context.Context, network, port string, ip net.
 		return nil, herr
 	}
 	return tc, nil
+}
+
+// verifyNoSNIUpstream 校验无 SNI 出站握手收到的上游证书链是否由受信任的根 CA 签发且在有效期内，
+// 防止路径中间人或被污染的 remote_hosts 用自签/伪造证书劫持 HTTPS 会话。
+func (p *Proxy) verifyNoSNIUpstream(cs tls.ConnectionState) error {
+	if len(cs.PeerCertificates) == 0 {
+		return errors.New("上游未提供 TLS 证书")
+	}
+	intermediates := x509.NewCertPool()
+	for _, cert := range cs.PeerCertificates[1:] {
+		intermediates.AddCert(cert)
+	}
+	opts := x509.VerifyOptions{
+		Roots:         p.upstreamRoots, // nil 表示使用系统根证书库
+		Intermediates: intermediates,
+		CurrentTime:   time.Now(),
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	if _, err := cs.PeerCertificates[0].Verify(opts); err != nil {
+		return fmt.Errorf("上游证书链不可信: %w", err)
+	}
+	return nil
 }
 
 func (p *Proxy) mitmCandidates(ctx context.Context, host string) []net.IP {

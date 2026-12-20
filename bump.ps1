@@ -1,4 +1,4 @@
-# bump.ps1 — 统一修改版本号（VERSION 文件 + cmd/tongtu/root.go）
+﻿# bump.ps1 — 统一修改版本号（VERSION 文件 + cmd/tongtu/root.go）
 #
 # 用法:
 #   .\bump.ps1 patch      # 0.0.1 -> 0.0.2   修 bug、小改动、文档整理
@@ -51,7 +51,7 @@ if ($new -eq $current) { throw "版本号没有变化: $current" }
 $go = Get-Content $versionGo -Raw
 $newGo = [regex]::Replace($go, 'var Version = "\d+\.\d+\.\d+"', "var Version = `"$new`"")
 if ($newGo -eq $go) { throw "没能在 root.go 里找到 var Version 声明" }
-Set-Content -Path $versionGo -Value $newGo -Encoding UTF8 -NoNewline
+[System.IO.File]::WriteAllText($versionGo, $newGo, (New-Object System.Text.UTF8Encoding $false))
 
 Write-Host "版本号: $current -> $new" -ForegroundColor Green
 Write-Host "  已更新 VERSION 与 cmd\tongtu\root.go" -ForegroundColor Gray

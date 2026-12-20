@@ -137,7 +137,7 @@ jobs:
             codesign --force --deep --sign - dist/Tongtu.app
             codesign --verify --deep --strict dist/Tongtu.app
             rm -f "dist/tongtu-${ver}-darwin-${{ matrix.goarch }}.tar.gz"
-            tar -C dist -czf "dist/tongtu-${ver}-darwin-${{ matrix.goarch }}.tar.gz" Tongtu.app
+            COPYFILE_DISABLE=1 tar -C dist -czf "dist/tongtu-${ver}-darwin-${{ matrix.goarch }}.tar.gz" Tongtu.app
             exit 0
           fi
           for name in MACOS_CERTIFICATE_P12 MACOS_CERTIFICATE_PASSWORD MACOS_SIGNING_IDENTITY APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD; do
@@ -162,7 +162,7 @@ jobs:
             --password "$APPLE_APP_PASSWORD" --wait
           xcrun stapler staple "$app"
           rm -f "dist/tongtu-${ver}-darwin-${{ matrix.goarch }}.tar.gz"
-          tar -C dist -czf "dist/tongtu-${ver}-darwin-${{ matrix.goarch }}.tar.gz" Tongtu.app
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/tongtu-${ver}-darwin-${{ matrix.goarch }}.tar.gz" Tongtu.app
 
       - uses: actions/upload-artifact@v4
         with:

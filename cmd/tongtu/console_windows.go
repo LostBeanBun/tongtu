@@ -19,12 +19,37 @@ const (
 
 var (
 	kernel32                  = windows.NewLazySystemDLL("kernel32.dll")
+	procAttachConsole         = kernel32.NewProc("AttachConsole")
 	procSetConsoleCtrlHandler = kernel32.NewProc("SetConsoleCtrlHandler")
 	procFreeConsole           = kernel32.NewProc("FreeConsole")
 	procGetConsoleProcessList = kernel32.NewProc("GetConsoleProcessList")
 	consoleClose              func()
 	consoleGone               atomic.Bool
 )
+
+// ensureConsole 在 -H windowsgui 编译产物从终端启动时挂载父进程控制台并重绑标准流，
+// 使 tongtu status / version / test / config / stop 在 PowerShell / cmd 中正常输出，
+// 而双击直接启动时父进程无控制台，AttachConsole 返回失败，不弹黑框。
+func ensureConsole() {
+	if consoleAttached() {
+		return
+	}
+	// 如果父进程已将 stdout 重定向到管道或文件，不覆盖重定向句柄。
+	if _, err := os.Stdout.Stat(); err == nil {
+		return
+	}
+	const attachParentProcess = ^uintptr(0) // (DWORD)-1
+	if r, _, _ := procAttachConsole.Call(attachParentProcess); r == 0 {
+		return
+	}
+	if out, err := os.OpenFile("CONOUT$", os.O_WRONLY, 0); err == nil {
+		os.Stdout = out
+		os.Stderr = out
+	}
+	if in, err := os.OpenFile("CONIN$", os.O_RDONLY, 0); err == nil {
+		os.Stdin = in
+	}
+}
 
 func consoleAvailable() bool {
 	if consoleGone.Load() {

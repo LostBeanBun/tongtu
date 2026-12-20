@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -39,7 +40,7 @@ var startCmd = &cobra.Command{
 		}
 		if cfg.UpgradedFrom > 0 {
 			fmt.Printf("提示: 配置已从 v%d 升级到 v%d（用户设置已保留），旧文件备份为 %s.v%d.bak\n",
-				cfg.UpgradedFrom, config.CurrentVersion, config.DefaultPath(), cfg.UpgradedFrom)
+				cfg.UpgradedFrom, config.CurrentVersion, configPath(), cfg.UpgradedFrom)
 		}
 		log := newLogger(cfg)
 		rs, err := rules.Load(cfg.Services)
@@ -93,7 +94,14 @@ var startCmd = &cobra.Command{
 			ConfigPath: flagConfig,
 			Log:        log,
 		})
+		cleanupEarlyGuard := func() {
+			releaseGuard()
+			if shouldDisarmRunOnce() {
+				disarmRunOnce(log)
+			}
+		}
 		if err := a.Start(); err != nil {
+			cleanupEarlyGuard()
 			return err
 		}
 		if needLateClaim(wantSys, a.Status().SystemProxy) {
@@ -125,10 +133,26 @@ var startCmd = &cobra.Command{
 		})
 		cs := control.New(cfg.Control, a, log)
 		cs.OnShutdown = signalQuit
+		cs.OnReload = func() (bool, error) {
+			next, err := config.LoadReadOnly(configPath())
+			if err != nil {
+				return false, err
+			}
+			if err := next.Validate(); err != nil {
+				return false, err
+			}
+			levelChanged := setLogLevel(next.Log.Level)
+			rulesChanged, err := a.ReloadRules(next)
+			if err != nil {
+				return false, err
+			}
+			return rulesChanged || levelChanged, nil
+		}
 		if err := cs.Start(); err != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			_ = a.Shutdown(ctx)
+			cleanupEarlyGuard()
 			return err
 		}
 		watchStop := make(chan struct{})
@@ -164,7 +188,8 @@ var startCmd = &cobra.Command{
 		if sink := logDisplay(); sink != nil {
 			sink.addSummary(title, rows)
 		}
-		if hasLogWindow {
+		useUIWindow := hasLogWindow && !(runtime.GOOS == "darwin" && flagNoTray)
+		if useUIWindow {
 			setWindowStatus(windowStatusOf(a, cfg))
 			wireWindowActions(a, cfg, signalQuit)
 			go refreshWindowStatus(a, cfg, watchStop)
@@ -223,12 +248,12 @@ var startCmd = &cobra.Command{
 				default:
 				}
 			}, toggleWindow, showWindow, func() {
-				checkUpdateDialog(log)
+				checkUpdateDialog(log, a.ProxyAddr())
 			})
 			signalQuit()
 			return <-shutdownErr
 		}
-		if hasLogWindow && !flagHidden {
+		if useUIWindow && !flagHidden {
 			if err := showLogWindow(); err != nil {
 				log.Warn("无法创建界面窗口，保留控制台窗口以便查看日志", "err", err)
 			} else {

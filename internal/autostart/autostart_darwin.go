@@ -3,15 +3,12 @@
 package autostart
 
 import (
-	"context"
 	"encoding/xml"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 )
 
 const (
@@ -20,12 +17,6 @@ const (
 	runLabel         = "com.tongtu.agent"
 	recoverLabel     = "com.tongtu.recover"
 )
-
-var runLaunchctl = func(args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	return exec.CommandContext(ctx, "launchctl", args...).CombinedOutput()
-}
 
 // EnableRun 由 autostart_unix.go 统一实现，这里提供 LaunchAgent 钩子。
 
@@ -45,17 +36,13 @@ func installEntry(path, label, cmdLine string) error {
 	return writePlist(path, label, splitCmdArgs(cmdLine))
 }
 
-func removeEntry(path, label string) error {
-	if err := removeIfExists(path); err != nil {
-		return err
-	}
-	_, _ = runLaunchctl("bootout", launchDomain()+"/"+label)
-	return nil
+func removeEntry(path, _ string) error {
+	// 仅删除 LaunchAgent plist，不调用 launchctl bootout：
+	// 若当前进程正是由该 LaunchAgent 拉起的，bootout 会立即向自身发送 SIGTERM 导致正在运行的服务被误杀。
+	return removeIfExists(path)
 }
 
 func readEntryCmd(path string) (string, error) { return readPlistCmd(path) }
-
-func launchDomain() string { return "gui/" + strconv.Itoa(os.Getuid()) }
 
 func plistPath(name string) (string, error) {
 	home, err := os.UserHomeDir()
@@ -133,6 +120,9 @@ func readPlistCmd(path string) (string, error) {
 	if len(args) == 0 {
 		return "", nil
 	}
+	if len(args) == 1 {
+		return strconv.Quote(args[0]), nil
+	}
 	return strconv.Quote(args[0]) + " " + strings.Join(args[1:], " "), nil
 }
 
@@ -148,10 +138,24 @@ func splitCmdArgs(cmdLine string) []string {
 		return nil
 	}
 	if strings.HasPrefix(s, `"`) {
-		if end := strings.Index(s[1:], `"`); end >= 0 {
-			exe := s[1 : 1+end]
-			rest := strings.Fields(s[1+end+1:])
-			return append([]string{exe}, rest...)
+		var b strings.Builder
+		escaped := false
+		for i := 1; i < len(s); i++ {
+			ch := s[i]
+			if escaped {
+				b.WriteByte(ch)
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				rest := strings.Fields(s[i+1:])
+				return append([]string{b.String()}, rest...)
+			}
+			b.WriteByte(ch)
 		}
 	}
 	return strings.Fields(s)

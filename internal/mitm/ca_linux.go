@@ -67,6 +67,11 @@ func installPlatform(_ *CA, certPath string) error {
 func uninstallPlatform(_ *CA) error {
 	store, ok := detectLinuxTrustStore()
 	if !ok {
+		syncNSSDB("", false)
+		return nil
+	}
+	if _, err := os.Stat(store.certDest); os.IsNotExist(err) {
+		syncNSSDB("", false)
 		return nil
 	}
 	args := append([]string{store.certDest}, store.updateCmd...)
@@ -88,19 +93,26 @@ func runPrivilegedShell(script string, args ...string) error {
 		}
 		return nil
 	}
+	var pkErr error
 	if _, err := exec.LookPath("pkexec"); err == nil {
 		out, err := exec.CommandContext(ctx, "pkexec", append([]string{"sh"}, shArgs...)...).CombinedOutput()
 		if err == nil {
 			return nil
 		}
-		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+		pkErr = fmt.Errorf("pkexec: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	if _, err := exec.LookPath("sudo"); err == nil {
 		out, err := exec.CommandContext(ctx, "sudo", append([]string{"-n", "sh"}, shArgs...)...).CombinedOutput()
 		if err == nil {
 			return nil
 		}
+		if pkErr != nil {
+			return fmt.Errorf("%v；回退 sudo 失败: %v: %s", pkErr, err, strings.TrimSpace(string(out)))
+		}
 		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+	}
+	if pkErr != nil {
+		return pkErr
 	}
 	return fmt.Errorf("需要管理员权限（未找到 pkexec 或免密 sudo）")
 }
@@ -117,10 +129,11 @@ func syncNSSDB(certPath string, add bool) {
 	if _, err := os.Stat(nssDir); err != nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 	db := "sql:" + nssDir
+	_ = exec.CommandContext(ctx, "certutil", "-d", db, "-D", "-n", "Tongtu Local CA").Run()
 	if add {
-		_ = exec.Command("certutil", "-d", db, "-A", "-t", "C,,", "-n", "Tongtu Local CA", "-i", certPath).Run()
-	} else {
-		_ = exec.Command("certutil", "-d", db, "-D", "-n", "Tongtu Local CA").Run()
+		_ = exec.CommandContext(ctx, "certutil", "-d", db, "-A", "-t", "C,,", "-n", "Tongtu Local CA", "-i", certPath).Run()
 	}
 }

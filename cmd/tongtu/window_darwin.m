@@ -29,7 +29,7 @@ static NSWindow *gWindow;
 static NSView *gContent;            // 控件容器（flipped）；玻璃背景在这里面或者包着它
 static _Atomic int gUIReady;        // 主队列已接管 AppKit：对话框可以同步切主线程
 static BOOL gHiding;                // 收起动画进行中：避免动画结束把刚打开的面板又关掉
-static BOOL gModal;                 // 原生对话框正在显示：失焦不要收起面板
+static int gModalCount;             // 原生对话框嵌套计数：>0 时失焦不要收起面板
 static NSTimeInterval gAutoHideAt; // 最近一次「点面板外面自动收起」的时间
 static NSPoint gAnchor;            // 菜单栏图标的点击位置：面板水平对齐到它下方
 static BOOL gHasAnchor;
@@ -87,7 +87,7 @@ static NSView *gDot;
 @end
 @implementation TTWindowDelegate
 - (void)windowDidResignKey:(NSNotification *)note {
-	if (gModal) {
+	if (gModalCount > 0) {
 		return; // 自己的对话框抢了焦点：面板留在原地，关掉对话框后继续用
 	}
 	if (gWindow != nil && gWindow.isVisible) {
@@ -323,15 +323,29 @@ static NSImage *tt_round_mask(CGFloat radius) {
 static NSView *tt_background(NSRect frame) {
 	Class glassClass = NSClassFromString(@"NSGlassEffectView");
 	if (glassClass != Nil) {
-		id glass = [[glassClass alloc] initWithFrame:frame];
-		[glass setValue:@(TTCornerRadius) forKey:@"cornerRadius"];
-		[glass setValue:@(0) forKey:@"style"]; // Regular：原生 Liquid Glass 折射与边缘高光
-		((NSView *)glass).wantsLayer = YES;
-		tt_apply_smooth_corners(((NSView *)glass).layer, TTCornerRadius);
-		if ([glass respondsToSelector:NSSelectorFromString(@"setEffectIsInteractive:")]) {
-			[glass setValue:@YES forKey:@"effectIsInteractive"];
+		@try {
+			id glass = [[glassClass alloc] initWithFrame:frame];
+			if (glass != nil) {
+				@try {
+					[glass setValue:@(TTCornerRadius) forKey:@"cornerRadius"];
+				} @catch (NSException *ignored) {
+				}
+				@try {
+					[glass setValue:@(0) forKey:@"style"]; // Regular：原生 Liquid Glass 折射与边缘高光
+				} @catch (NSException *ignored) {
+				}
+				((NSView *)glass).wantsLayer = YES;
+				tt_apply_smooth_corners(((NSView *)glass).layer, TTCornerRadius);
+				if ([glass respondsToSelector:NSSelectorFromString(@"setEffectIsInteractive:")]) {
+					@try {
+						[glass setValue:@YES forKey:@"effectIsInteractive"];
+					} @catch (NSException *ignored) {
+					}
+				}
+				return glass;
+			}
+		} @catch (NSException *ignored) {
 		}
-		return glass;
 	}
 	TTVisualEffectView *v = [[TTVisualEffectView alloc] initWithFrame:frame];
 	v.material = NSVisualEffectMaterialPopover;
@@ -530,7 +544,10 @@ static void tt_show_locked(void) {
 			}
 		}
 		f.origin.x = MAX(minX, MIN(x, maxX)) - TTShadowPad;
-		f.origin.y = NSMaxY(vf) - TTHeight - 5.0 - TTShadowPad;
+		CGFloat minY = NSMinY(vf) + margin;
+		CGFloat maxY = NSMaxY(vf) - TTHeight - 5.0;
+		CGFloat y = MAX(minY, maxY);
+		f.origin.y = y - TTShadowPad;
 		[gWindow setFrame:f display:YES];
 	}
 	// 面板收起时不会收到 mouseExited，重新打开前先清掉上一次的悬停高亮。
@@ -600,6 +617,16 @@ void tt_ui_init(void) {
 	});
 }
 
+void tt_ui_close(void) {
+	// 立即清零就绪标志，防止退出瞬间后台 goroutine 调 tt_alert 在已停止的主队列上 dispatch_sync 死锁。
+	atomic_store(&gUIReady, 0);
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (gWindow != nil) {
+			tt_hide_locked(NO);
+		}
+	});
+}
+
 int tt_ui_ready(void) { return atomic_load(&gUIReady) ? 1 : 0; }
 
 // 原生对话框：从任意 goroutine 同步切到主线程，等用户点完再返回。
@@ -633,11 +660,13 @@ int tt_alert(const char *title, const char *msg, int yes_no, int style) {
 		}
 		alert.window.level = NSFloatingWindowLevel;
 		[NSApp activateIgnoringOtherApps:YES];
-		BOOL panelWasVisible = gWindow != nil && gWindow.isVisible;
-		gModal = YES;
+		BOOL panelWasVisible = gWindow != nil && gWindow.isVisible && !gHiding;
+		gModalCount++;
 		NSModalResponse r = [alert runModal];
-		gModal = NO;
-		if (panelWasVisible && gWindow != nil) {
+		if (gModalCount > 0) {
+			gModalCount--;
+		}
+		if (panelWasVisible && gWindow != nil && !gHiding) {
 			// 对话框关掉后把焦点还给面板，失焦收起与 Esc 继续有效。
 			[gWindow makeKeyAndOrderFront:nil];
 			[gWindow makeFirstResponder:gContent];

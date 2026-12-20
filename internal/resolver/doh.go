@@ -112,6 +112,7 @@ type Resolver struct {
 	remote *remoteHosts
 	static map[string][]net.IP
 	mu     sync.RWMutex
+	gen    uint64 // Reset 时递增，避免旧网络的在途结果污染新状态
 	cache  map[string]cacheEntry
 	neg    map[string]negativeEntry
 	order  []string // 端点故障转移顺序
@@ -151,7 +152,7 @@ func New(cfg Config, log *slog.Logger) *Resolver {
 	static := make(map[string][]net.IP, len(cfg.StaticHosts))
 	for h, raw := range cfg.StaticHosts {
 		for _, s := range raw {
-			addHostIP(static, h, s)
+			addHostIP(static, h, s, true)
 		}
 	}
 	return &Resolver{
@@ -218,7 +219,7 @@ func (r *Resolver) Lookup(ctx context.Context, host string) ([]net.IP, error) {
 	}
 	r.stats.cacheMisses.Add(1)
 	for {
-		fl, leader := r.join(r.lookups, host)
+		fl, leader := r.join(flightLookup, host)
 		if !leader {
 			r.stats.coalesced.Add(1)
 			select {
@@ -234,30 +235,31 @@ func (r *Resolver) Lookup(ctx context.Context, host string) ([]net.IP, error) {
 			}
 		}
 		ips, err := r.lookupUncoalesced(ctx, host)
-		r.finish(r.lookups, host, fl, ips, err, ctx.Err() != nil)
+		r.finish(flightLookup, host, fl, ips, err, ctx.Err() != nil)
 		return ips, err
 	}
 }
 
 func (r *Resolver) lookupUncoalesced(ctx context.Context, host string) ([]net.IP, error) {
+	gen := r.currentGen()
 	var errs []string
 	for _, ep := range r.unionOrder() {
-		ips, ttl, err := r.queryBest(ctx, ep, host)
+		ips, ttl, err := r.queryBest(ctx, ep, host, gen)
 		if err != nil {
 			if isNoRecord(err) {
-				r.markOK(ep)
+				r.markOKGen(gen, ep)
 				continue
 			}
 			if ctx.Err() != nil {
 				// 调用方取消不是端点故障，不降权、不记错误。
 				return nil, ctx.Err()
 			}
-			r.markFail(ep, err)
+			r.markFailGen(gen, ep, err)
 			errs = append(errs, fmt.Sprintf("%s: %v", ep, err))
 			continue
 		}
-		r.markOK(ep)
-		r.store(host, ips, ttl)
+		r.markOKGen(gen, ep)
+		r.storeGen(gen, host, ips, ttl)
 		return ips, nil
 	}
 	if ctx.Err() != nil {
@@ -278,7 +280,7 @@ func (r *Resolver) lookupUncoalesced(ctx context.Context, host string) ([]net.IP
 		if len(errs) == 0 {
 			// 所有端点都明确说“没有记录”，系统 DNS 也认同：这是确定的解析失败，
 			// 短时负缓存可以避免同一无效域名反复打满所有端点。
-			r.storeNegative(host, final)
+			r.storeNegativeGen(gen, host, final)
 		}
 		return nil, final
 	}
@@ -290,9 +292,24 @@ func (r *Resolver) lookupUncoalesced(ctx context.Context, host string) ([]net.IP
 	return ips, nil
 }
 
-func (r *Resolver) join(m map[string]*flight, host string) (*flight, bool) {
+type flightKind uint8
+
+const (
+	flightLookup flightKind = iota
+	flightAll
+)
+
+func (r *Resolver) flightMapLocked(kind flightKind) map[string]*flight {
+	if kind == flightAll {
+		return r.allFlights
+	}
+	return r.lookups
+}
+
+func (r *Resolver) join(kind flightKind, host string) (*flight, bool) {
 	r.flightMu.Lock()
 	defer r.flightMu.Unlock()
+	m := r.flightMapLocked(kind)
 	if fl := m[host]; fl != nil {
 		return fl, false
 	}
@@ -301,8 +318,9 @@ func (r *Resolver) join(m map[string]*flight, host string) (*flight, bool) {
 	return fl, true
 }
 
-func (r *Resolver) finish(m map[string]*flight, host string, fl *flight, ips []net.IP, err error, canceled bool) {
+func (r *Resolver) finish(kind flightKind, host string, fl *flight, ips []net.IP, err error, canceled bool) {
 	r.flightMu.Lock()
+	m := r.flightMapLocked(kind)
 	if m[host] == fl {
 		delete(m, host)
 	}
@@ -358,6 +376,10 @@ func (r *Resolver) LookupAll(ctx context.Context, host string) []net.IP {
 		r.stats.cacheHits.Add(1)
 		return r.mergeRemote(host, ips)
 	}
+	if _, ok := r.negativeFromCache(host); ok {
+		r.stats.negativeHits.Add(1)
+		return nil
+	}
 	r.stats.cacheMisses.Add(1)
 	return r.LookupAllUncached(ctx, host)
 }
@@ -373,7 +395,7 @@ func (r *Resolver) LookupAllUncached(ctx context.Context, host string) []net.IP 
 		return nil
 	}
 	for {
-		fl, leader := r.join(r.allFlights, host)
+		fl, leader := r.join(flightAll, host)
 		if !leader {
 			r.stats.coalesced.Add(1)
 			select {
@@ -387,7 +409,7 @@ func (r *Resolver) LookupAllUncached(ctx context.Context, host string) []net.IP 
 			}
 		}
 		ips, canceled := r.lookupAllUncached(ctx, host)
-		r.finish(r.allFlights, host, fl, ips, nil, canceled)
+		r.finish(flightAll, host, fl, ips, nil, canceled)
 		return ips
 	}
 }
@@ -399,33 +421,36 @@ func (r *Resolver) lookupAllUncached(ctx context.Context, host string) ([]net.IP
 		ttl time.Duration
 		err error
 	}
+	gen := r.currentGen()
 	order := r.unionOrder()
 	resCh := make(chan result, len(order))
 	for _, ep := range order {
 		go func(ep string) {
-			ips, ttl, err := r.queryBest(context.WithoutCancel(ctx), ep, host)
+			ips, ttl, err := r.queryBest(context.WithoutCancel(ctx), ep, host, gen)
 			resCh <- result{ep: ep, ips: ips, ttl: ttl, err: err}
 		}(ep)
 	}
 	seen := make(map[string]bool, len(order))
 	var out []net.IP
 	var minTTL time.Duration
+	hadTransportErr := false
 	account := func(res result) bool {
 		if res.err != nil {
 			if isNoRecord(res.err) {
-				r.markOK(res.ep)
+				r.markOKGen(gen, res.ep)
 				return false
 			}
 			if !errors.Is(res.err, context.Canceled) {
-				r.markFail(res.ep, res.err)
+				hadTransportErr = true
+				r.markFailGen(gen, res.ep, res.err)
 			}
 			return false
 		}
 		if len(res.ips) == 0 {
-			r.markOK(res.ep)
+			r.markOKGen(gen, res.ep)
 			return false
 		}
-		r.markOK(res.ep)
+		r.markOKGen(gen, res.ep)
 		return true
 	}
 	accountLate := func(pending int) {
@@ -487,9 +512,18 @@ loop:
 	out = r.mergeRemote(host, out)
 	canceled := ctx.Err() != nil
 	if len(out) == 0 {
+		if !canceled && !hadTransportErr && len(order) > 0 && read == len(order) {
+			r.storeNegativeGen(gen, host, fmt.Errorf("DoH 无该域名记录: %s", host))
+		}
 		return nil, canceled
 	}
-	r.store(host, out, minTTL)
+	ttl := minTTL
+	if ttl < r.cfg.CacheMin {
+		ttl = r.cfg.CacheMin
+	} else if ttl > r.cfg.CacheMax {
+		ttl = r.cfg.CacheMax
+	}
+	r.storeGen(gen, host, out, ttl)
 	return out, canceled
 }
 
@@ -558,6 +592,7 @@ func (r *Resolver) Stats() Stats {
 // Reset 丢弃与旧网络绑定的解析状态：DNS 缓存、端点故障顺序与故障标记、远程 hosts 缓存。
 func (r *Resolver) Reset() {
 	r.mu.Lock()
+	r.gen++
 	r.cache = make(map[string]cacheEntry)
 	r.neg = make(map[string]negativeEntry)
 	r.order = append([]string(nil), r.cfg.Endpoints...)
@@ -571,6 +606,12 @@ func (r *Resolver) Reset() {
 		r.remote.invalidate()
 	}
 	r.client.CloseIdleConnections()
+}
+
+func (r *Resolver) currentGen() uint64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.gen
 }
 
 const (
@@ -590,7 +631,7 @@ func isNoRecord(err error) bool {
 	return errors.Is(err, errNoRecords) || errors.Is(err, errNXDomain)
 }
 
-func (r *Resolver) query(ctx context.Context, endpoint, host, qtype string) ([]net.IP, time.Duration, error) {
+func (r *Resolver) query(ctx context.Context, endpoint, host, qtype string, gen uint64) ([]net.IP, time.Duration, error) {
 	qctx, cancel := context.WithTimeout(ctx, r.cfg.Timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(qctx, http.MethodGet, endpoint+"?name="+url.QueryEscape(host)+"&type="+qtype, nil)
@@ -615,7 +656,7 @@ func (r *Resolver) query(ctx context.Context, endpoint, host, qtype string) ([]n
 	if err := json.Unmarshal(body, &msg); err != nil {
 		return nil, 0, fmt.Errorf("响应解析失败: %w", err)
 	}
-	r.recordLatency(endpoint, time.Since(start))
+	r.recordLatencyGen(gen, endpoint, time.Since(start))
 	if msg.Status == dnsStatusNXDomain {
 		return nil, 0, fmt.Errorf("%w: %s", errNXDomain, host)
 	}
@@ -658,12 +699,12 @@ func (r *Resolver) query(ctx context.Context, endpoint, host, qtype string) ([]n
 	return ips, minTTL, nil
 }
 
-func (r *Resolver) queryBest(ctx context.Context, endpoint, host string) ([]net.IP, time.Duration, error) {
-	ips, ttl, err := r.query(ctx, endpoint, host, qtypeA)
+func (r *Resolver) queryBest(ctx context.Context, endpoint, host string, gen uint64) ([]net.IP, time.Duration, error) {
+	ips, ttl, err := r.query(ctx, endpoint, host, qtypeA, gen)
 	if !errors.Is(err, errNoRecords) {
 		return ips, ttl, err
 	}
-	return r.query(ctx, endpoint, host, qtypeAAAA)
+	return r.query(ctx, endpoint, host, qtypeAAAA, gen)
 }
 
 func (r *Resolver) fromCache(host string) ([]net.IP, bool) {
@@ -679,10 +720,18 @@ func (r *Resolver) fromCache(host string) ([]net.IP, bool) {
 }
 
 func (r *Resolver) store(host string, ips []net.IP, ttl time.Duration) {
+	r.storeGen(r.currentGen(), host, ips, ttl)
+}
+
+func (r *Resolver) storeGen(gen uint64, host string, ips []net.IP, ttl time.Duration) {
 	cp := make([]net.IP, len(ips))
 	copy(cp, ips)
 	now := time.Now()
 	r.mu.Lock()
+	if r.gen != gen {
+		r.mu.Unlock()
+		return
+	}
 	if len(r.cache) >= maxCacheEntries {
 		r.trimCacheLocked(now)
 	}
@@ -725,7 +774,15 @@ func (r *Resolver) negativeFromCache(host string) (error, bool) {
 }
 
 func (r *Resolver) storeNegative(host string, err error) {
+	r.storeNegativeGen(r.currentGen(), host, err)
+}
+
+func (r *Resolver) storeNegativeGen(gen uint64, host string, err error) {
 	r.mu.Lock()
+	if r.gen != gen {
+		r.mu.Unlock()
+		return
+	}
 	if len(r.neg) >= maxNegativeEntries {
 		for k := range r.neg {
 			delete(r.neg, k)
@@ -742,9 +799,12 @@ func (r *Resolver) snapshotOrder() []string {
 	return append([]string(nil), r.order...)
 }
 
-func (r *Resolver) markFail(endpoint string, err error) {
+func (r *Resolver) markFailGen(gen uint64, endpoint string, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.gen != gen {
+		return
+	}
 	st := r.state[endpoint]
 	st.err = err
 	st.lastTry = time.Now()
@@ -758,9 +818,12 @@ func (r *Resolver) markFail(endpoint string, err error) {
 	}
 }
 
-func (r *Resolver) markOK(endpoint string) {
+func (r *Resolver) markOKGen(gen uint64, endpoint string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.gen != gen {
+		return
+	}
 	st := r.state[endpoint]
 	st.lastOK = time.Now()
 	st.lastTry = st.lastOK
@@ -768,14 +831,17 @@ func (r *Resolver) markOK(endpoint string) {
 	r.state[endpoint] = st
 }
 
-// recordLatency 用指数滑动平均（新样本占 1/5）记录成功请求的耗时，
+// recordLatencyGen 用指数滑动平均（新样本占 1/5）记录成功请求的耗时，
 // 供 Health 展示，也用于把更快的端点排到前面。
-func (r *Resolver) recordLatency(endpoint string, d time.Duration) {
+func (r *Resolver) recordLatencyGen(gen uint64, endpoint string, d time.Duration) {
 	if d <= 0 {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.gen != gen {
+		return
+	}
 	st := r.state[endpoint]
 	if st.latency <= 0 {
 		st.latency = d
@@ -941,7 +1007,7 @@ func parseHosts(text string, out map[string][]net.IP) int {
 			continue
 		}
 		for _, host := range fields[1:] {
-			if addHostIP(out, host, fields[0]) {
+			if addHostIP(out, host, fields[0], false) {
 				count++
 			}
 		}
@@ -959,10 +1025,14 @@ func hasIP(ips []net.IP, ip net.IP) bool {
 }
 
 // addHostIP 规范化并追加一条「主机名 -> IPv4」记录，返回是否新增。
-func addHostIP(out map[string][]net.IP, host, raw string) bool {
+// 外部远程 hosts（allowPrivate=false）拒绝私网地址，防止上游源被污染后将流量导流至局域网。
+func addHostIP(out map[string][]net.IP, host, raw string, allowPrivate bool) bool {
 	host = normalizeHost(host)
 	ip := net.ParseIP(strings.TrimSpace(raw))
 	if host == "" || ip == nil || ip.To4() == nil || !validIP(ip) {
+		return false
+	}
+	if !allowPrivate && ip.IsPrivate() {
 		return false
 	}
 	ip = ip.To4()

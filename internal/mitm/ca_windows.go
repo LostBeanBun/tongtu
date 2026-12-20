@@ -41,6 +41,9 @@ func installPlatform(_ *CA, certPath string) error {
 }
 
 func uninstallPlatform(ca *CA) error {
+	if ok, err := installedPlatform(ca); err != nil || !ok {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	out, err := hiddenCmd(ctx, "certutil", "-user", "-delstore", "Root", ca.Thumbprint()).CombinedOutput()

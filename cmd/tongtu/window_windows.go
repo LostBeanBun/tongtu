@@ -33,20 +33,20 @@ func u32(name string) *windows.LazyProc { return user32.NewProc(name) }
 func g32(name string) *windows.LazyProc { return gdi32.NewProc(name) }
 
 const (
-	wmSize, wmClose, wmQueryEndSession, wmEndSession   = 0x0005, 0x0010, 0x0011, 0x0016
-	wmSetFont, wmCommand, wmVScroll, wmCtlColorEdit    = 0x0030, 0x0111, 0x0115, 0x0133
-	wmCtlColorStatic, wmPowerBroadcast, wmDpiChanged   = 0x0138, 0x0218, 0x02E0
-	wmThemeChanged, wmContextMenu, wmCopy, wmGetMinMax = 0x031A, 0x007B, 0x0301, 0x0024
-	wmAppQuit                                          = 0x8001
-	emSetSel, emReplaceSel, emGetTextLen               = 0x00B1, 0x00C2, 0x000E
-	wsOverlappedWindow, wsChild, wsVisible             = 0x00CF0000, 0x40000000, 0x10000000
-	wsVScroll, wsTabStop, wsClipChildren               = 0x00200000, 0x00010000, 0x02000000
-	esMultiline, esAutoVScroll, esReadOnly             = 0x0004, 0x0040, 0x0800
-	swShow, swRestore, sbBot, cwUseDefault             = 5, 9, 7, 0x80000000
-	tpmRightButton, tpmReturnCmd, mfString, mfSep      = 0x0002, 0x0100, 0x0000, 0x0800
-	pbtResumeCrit, pbtResumeSusp, pbtResumeAuto        = 0x0006, 0x0007, 0x0012
-	idBtnSys                                           = 101
-	windowMaxBytes                                     = 256 << 10
+	wmSize, wmClose, wmQueryEndSession, wmEndSession     = 0x0005, 0x0010, 0x0011, 0x0016
+	wmSetFont, wmCommand, wmVScroll, wmCtlColorEdit      = 0x0030, 0x0111, 0x0115, 0x0133
+	wmCtlColorStatic, wmPowerBroadcast, wmDpiChanged     = 0x0138, 0x0218, 0x02E0
+	wmThemeChanged, wmContextMenu, wmCopy, wmGetMinMax   = 0x031A, 0x007B, 0x0301, 0x0024
+	wmAppQuit, wmAppLog                                  = 0x8001, 0x8002
+	emSetSel, emReplaceSel, emSetLimitText, emGetTextLen = 0x00B1, 0x00C2, 0x00C5, 0x000E
+	wsOverlappedWindow, wsChild, wsVisible               = 0x00CF0000, 0x40000000, 0x10000000
+	wsVScroll, wsTabStop, wsClipChildren                 = 0x00200000, 0x00010000, 0x02000000
+	esMultiline, esAutoVScroll, esReadOnly               = 0x0004, 0x0040, 0x0800
+	swShow, swRestore, sbBot, cwUseDefault               = 5, 9, 7, 0x80000000
+	tpmRightButton, tpmReturnCmd, mfString, mfSep        = 0x0002, 0x0100, 0x0000, 0x0800
+	pbtResumeCrit, pbtResumeSusp, pbtResumeAuto          = 0x0006, 0x0007, 0x0012
+	idBtnSys                                             = 101
+	windowMaxBytes                                       = 256 << 10
 )
 
 type pointT struct{ X, Y int32 }
@@ -85,6 +85,9 @@ type logWindow struct {
 	mu                     sync.Mutex
 	lines                  []logLine
 	lineBytes              int
+	pendingLines           []logLine
+	pendingFull            bool
+	logPosted              bool
 	status                 windowStatus
 	hwnd, edit, lbl        windows.Handle
 	btns                   [6]windows.Handle
@@ -216,18 +219,45 @@ func (w *logWindow) addLines(lines []logLine) {
 	}
 	if cut > 0 {
 		w.lines = append([]logLine(nil), w.lines[cut:]...)
+		w.pendingFull = true
+		w.pendingLines = nil
+	} else if !w.pendingFull {
+		w.pendingLines = append(w.pendingLines, lines...)
 	}
+	hwnd := w.hwnd
+	shouldPost := hwnd != 0 && !w.logPosted
+	if shouldPost {
+		w.logPosted = true
+	}
+	w.mu.Unlock()
+	if shouldPost {
+		u32("PostMessageW").Call(uintptr(hwnd), wmAppLog, 0, 0)
+	}
+}
+
+// flushPendingLogs 在窗口消息循环线程内批量把新增日志刷入 EDIT 控件，
+// 避免跨线程同步 SendMessageW 造成乱序或在右键菜单期间阻塞其他 goroutine。
+func (w *logWindow) flushPendingLogs() {
+	w.mu.Lock()
+	w.logPosted = false
 	edit := w.edit
+	full := w.pendingFull
+	pending := w.pendingLines
+	w.pendingFull = false
+	w.pendingLines = nil
 	w.mu.Unlock()
 	if edit == 0 {
 		return
 	}
-	if cut > 0 {
+	if full {
 		w.renderAll()
 		return
 	}
+	if len(pending) == 0 {
+		return
+	}
 	var b strings.Builder
-	for _, l := range lines {
+	for _, l := range pending {
 		b.WriteString(l.plain())
 		b.WriteString("\r\n")
 	}
@@ -441,6 +471,8 @@ func (w *logWindow) create() error {
 	if edit == 0 {
 		return callErr
 	}
+	// 默认 Win32 EDIT 上限只有 30,000 字符；调高至 512KB，防止日志累积后静默截断卡死。
+	procSendMessageW.Call(edit, emSetLimitText, 512<<10, 0)
 	w.mu.Lock()
 	w.hwnd, w.lbl, w.btns, w.edit, w.dpi = windows.Handle(hwnd), windows.Handle(lbl), btns, windows.Handle(edit), dpi
 	w.mu.Unlock()
@@ -654,6 +686,9 @@ func wndProc(hwnd windows.Handle, msg uint32, wparam uintptr, lparam unsafe.Poin
 		return 0
 	case wmClose:
 		procShowWindow.Call(uintptr(hwnd), swHide)
+		return 0
+	case wmAppLog:
+		lw.flushPendingLogs()
 		return 0
 	case wmAppQuit:
 		u32("DestroyWindow").Call(uintptr(hwnd))

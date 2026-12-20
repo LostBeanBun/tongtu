@@ -45,14 +45,13 @@ type linuxProxyState struct {
 
 func detectLinuxBackend() string {
 	de := strings.ToLower(os.Getenv("XDG_CURRENT_DESKTOP") + " " + os.Getenv("DESKTOP_SESSION"))
-	hasGsettings := hasGnomeProxySchema()
 	hasKDE := kdeWriteBin() != "" && kdeReadBin() != ""
 	if strings.Contains(de, "kde") || strings.Contains(de, "plasma") {
 		if hasKDE {
 			return "kde"
 		}
 	}
-	if hasGsettings {
+	if hasGnomeProxySchema() {
 		return "gnome"
 	}
 	if hasKDE {
@@ -133,9 +132,15 @@ func readGnomeValues() (*Values, error) {
 	}
 	extra, _ := json.Marshal(st)
 	v := &Values{ProxyEnable: ptr(uint(0)), Extra: extra}
-	if mode == "manual" && httpHost != "" && httpPort > 0 {
-		v.ProxyEnable = ptr(uint(1))
-		v.ProxyServer = ptr(net.JoinHostPort(httpHost, strconv.Itoa(httpPort)))
+	if mode == "manual" {
+		switch {
+		case httpHost != "" && httpPort > 0:
+			v.ProxyEnable = ptr(uint(1))
+			v.ProxyServer = ptr(net.JoinHostPort(httpHost, strconv.Itoa(httpPort)))
+		case httpsHost != "" && httpsPort > 0:
+			v.ProxyEnable = ptr(uint(1))
+			v.ProxyServer = ptr(net.JoinHostPort(httpsHost, strconv.Itoa(httpsPort)))
+		}
 	}
 	if ignore != "" {
 		v.ProxyOverride = ptr(ignore)
@@ -161,8 +166,12 @@ func readKDEValues() (*Values, error) {
 	}
 	extra, _ := json.Marshal(st)
 	v := &Values{ProxyEnable: ptr(uint(0)), Extra: extra}
-	if st.KDEProxyType == "1" && st.KDEHTTP != "" {
-		addr := strings.TrimPrefix(strings.TrimPrefix(st.KDEHTTP, "http://"), "https://")
+	rawKDE := st.KDEHTTP
+	if rawKDE == "" {
+		rawKDE = st.KDEHTTPS
+	}
+	if st.KDEProxyType == "1" && rawKDE != "" {
+		addr := strings.TrimPrefix(strings.TrimPrefix(rawKDE, "http://"), "https://")
 		addr = strings.ReplaceAll(addr, " ", ":")
 		v.ProxyEnable = ptr(uint(1))
 		v.ProxyServer = ptr(addr)
@@ -301,25 +310,29 @@ func platformRestore(target *Values) error {
 		if mode == "" {
 			mode = "none"
 		}
+		var errs []error
+		setG := func(args ...string) {
+			if out, err := runLinuxCmd("gsettings", args...); err != nil {
+				errs = append(errs, fmt.Errorf("gsettings %s 失败: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out))))
+			}
+		}
 		if st.HTTPHost != "" {
-			_, _ = runLinuxCmd("gsettings", "set", "org.gnome.system.proxy.http", "host", st.HTTPHost)
+			setG("set", "org.gnome.system.proxy.http", "host", st.HTTPHost)
 		}
 		if st.HTTPPort > 0 {
-			_, _ = runLinuxCmd("gsettings", "set", "org.gnome.system.proxy.http", "port", strconv.Itoa(st.HTTPPort))
+			setG("set", "org.gnome.system.proxy.http", "port", strconv.Itoa(st.HTTPPort))
 		}
 		if st.HTTPSHost != "" {
-			_, _ = runLinuxCmd("gsettings", "set", "org.gnome.system.proxy.https", "host", st.HTTPSHost)
+			setG("set", "org.gnome.system.proxy.https", "host", st.HTTPSHost)
 		}
 		if st.HTTPSPort > 0 {
-			_, _ = runLinuxCmd("gsettings", "set", "org.gnome.system.proxy.https", "port", strconv.Itoa(st.HTTPSPort))
+			setG("set", "org.gnome.system.proxy.https", "port", strconv.Itoa(st.HTTPSPort))
 		}
 		if st.IgnoreHosts != "" {
-			_, _ = runLinuxCmd("gsettings", "set", "org.gnome.system.proxy", "ignore-hosts", st.IgnoreHosts)
+			setG("set", "org.gnome.system.proxy", "ignore-hosts", st.IgnoreHosts)
 		}
-		if out, err := runLinuxCmd("gsettings", "set", "org.gnome.system.proxy", "mode", mode); err != nil {
-			return fmt.Errorf("还原 GNOME 系统代理失败: %w: %s", err, strings.TrimSpace(string(out)))
-		}
-		return nil
+		setG("set", "org.gnome.system.proxy", "mode", mode)
+		return errors.Join(errs...)
 	case "kde":
 		bin := kdeWriteBin()
 		if bin == "" {
@@ -329,14 +342,19 @@ func platformRestore(target *Values) error {
 		if ptype == "" {
 			ptype = "0"
 		}
-		_, _ = runLinuxCmd(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", st.KDEHTTP)
-		_, _ = runLinuxCmd(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", st.KDEHTTPS)
-		_, _ = runLinuxCmd(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor", st.KDENoProxy)
-		if out, err := runLinuxCmd(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", ptype); err != nil {
-			return fmt.Errorf("还原 KDE 系统代理失败: %w: %s", err, strings.TrimSpace(string(out)))
+		var errs []error
+		for _, kv := range [][2]string{
+			{"httpProxy", st.KDEHTTP},
+			{"httpsProxy", st.KDEHTTPS},
+			{"NoProxyFor", st.KDENoProxy},
+			{"ProxyType", ptype},
+		} {
+			if out, err := runLinuxCmd(bin, "--file", "kioslaverc", "--group", "Proxy Settings", "--key", kv[0], kv[1]); err != nil {
+				errs = append(errs, fmt.Errorf("还原 KDE %s 失败: %w: %s", kv[0], err, strings.TrimSpace(string(out))))
+			}
 		}
 		notifyKDEReload()
-		return nil
+		return errors.Join(errs...)
 	default:
 		return ErrUnsupported
 	}

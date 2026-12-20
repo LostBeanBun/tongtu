@@ -24,9 +24,11 @@ func consoleAvailable() bool {
 	return true
 }
 
+func ensureConsole() {}
+
 func detachConsole() bool { return false }
 
-func consoleAttached() bool { return true }
+func consoleAttached() bool { return consoleAvailable() }
 
 func installConsoleCloseHandler(func()) {}
 
@@ -88,4 +90,3 @@ func setSessionEndHandler(func())        {}
 func setPowerResumeHandler(func(string)) {}
 func setDPIAware()                       {}
 func enableDarkMenus()                   {}
-func closeUIWindows()                    {}

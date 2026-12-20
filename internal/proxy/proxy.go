@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"log/slog"
@@ -36,28 +37,34 @@ type counters struct {
 
 // Proxy 是一个本地正向代理：
 type Proxy struct {
-	ruleSet           atomic.Pointer[rules.Set]
-	lookup            LookupFunc
-	log               *slog.Logger
-	dialer            *net.Dialer
-	tr                *http.Transport
-	rp                *httputil.ReverseProxy
-	c                 counters
-	mitmMu            sync.RWMutex
-	mitmActive        atomic.Bool
-	mitmCa            *mitm.CA
-	matchMITM         func(host string) bool
-	lookupAll         LookupAllFunc
-	lookupAllUncached LookupAllFunc
-	mtr               *http.Transport
-	mrp               *httputil.ReverseProxy
-	mitmHandler       http.Handler
-	goodMu            sync.Mutex
-	good              map[string]goodEntry
-	allowLoopback     bool
-	warmPort          string
-	hosts             *hostTable
-	bufPool           *proxyBufferPool
+	ruleSet            atomic.Pointer[rules.Set]
+	lookup             LookupFunc
+	log                *slog.Logger
+	dialer             *net.Dialer
+	tr                 *http.Transport
+	rp                 *httputil.ReverseProxy
+	c                  counters
+	mitmMu             sync.RWMutex
+	mitmActive         atomic.Bool
+	mitmCa             *mitm.CA
+	matchMITM          func(host string) bool
+	fragMu             sync.RWMutex
+	fragActive         atomic.Bool
+	fragOpts           FragmentOptions
+	matchFrag          func(host string) bool
+	lookupAll          LookupAllFunc
+	lookupAllUncached  LookupAllFunc
+	mtr                *http.Transport
+	mrp                *httputil.ReverseProxy
+	mitmHandler        http.Handler
+	goodMu             sync.Mutex
+	good               map[string]goodEntry
+	allowLoopback      bool
+	skipUpstreamVerify bool           // 仅单元测试对自签 httptest.NewTLSServer 放行
+	upstreamRoots      *x509.CertPool // 仅测试注入自定义根池（nil 表示使用系统根证书）
+	warmPort           string
+	hosts              *hostTable
+	bufPool            *proxyBufferPool
 }
 
 // LookupFunc 解析主机名到 IP 列表（生产实现为 resolver.Resolver.Lookup）。
@@ -216,6 +223,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !r.URL.IsAbs() {
+		if r.Method == http.MethodGet && r.URL.Path == "/proxy.pac" {
+			p.servePAC(w, r)
+			return
+		}
 		if r.Host == "" {
 			http.Error(w, "tongtu proxy: 请求必须使用绝对 URI", http.StatusBadRequest)
 			return
@@ -224,14 +235,48 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "tongtu proxy: 不能直接把代理自身作为目标主机", http.StatusBadRequest)
 			return
 		}
+		if isRemoteLoopbackTarget(r.RemoteAddr, r.Host) {
+			http.Error(w, "tongtu proxy: 禁止非本机客户端访问回环地址", http.StatusForbidden)
+			return
+		}
 		r.URL.Scheme = "http"
 		r.URL.Host = r.Host
-	} else if isSelfTarget(r.Context(), r.URL.Host, defaultPortForScheme(r.URL.Scheme)) {
-		http.Error(w, "tongtu proxy: 不能将请求转发回代理自身", http.StatusLoopDetected)
-		return
+	} else {
+		if isSelfTarget(r.Context(), r.URL.Host, defaultPortForScheme(r.URL.Scheme)) {
+			http.Error(w, "tongtu proxy: 不能将请求转发回代理自身", http.StatusLoopDetected)
+			return
+		}
+		if isRemoteLoopbackTarget(r.RemoteAddr, r.URL.Host) {
+			http.Error(w, "tongtu proxy: 禁止非本机客户端访问回环地址", http.StatusForbidden)
+			return
+		}
 	}
 	r.Header.Set(proxyLoopHeader, "1")
 	p.rp.ServeHTTP(w, r)
+}
+
+func (p *Proxy) servePAC(w http.ResponseWriter, r *http.Request) {
+	proxyAddr := strings.TrimSpace(r.Host)
+	if proxyAddr == "" {
+		if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
+			proxyAddr = la.String()
+		}
+	}
+	if h, port, err := net.SplitHostPort(proxyAddr); err == nil {
+		if h == "" || h == "0.0.0.0" {
+			proxyAddr = net.JoinHostPort("127.0.0.1", port)
+		} else if h == "::" {
+			proxyAddr = net.JoinHostPort("::1", port)
+		}
+	}
+	rs := p.ruleSet.Load()
+	script := "function FindProxyForURL(url, host) { return \"DIRECT\"; }\n"
+	if rs != nil {
+		script = rs.GeneratePAC(proxyAddr)
+	}
+	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	_, _ = io.WriteString(w, script)
 }
 
 func defaultPortForScheme(scheme string) string {
@@ -270,10 +315,37 @@ func isSelfTarget(ctx context.Context, target, defaultPort string) bool {
 	if tHost == "localhost" {
 		return lHost == "localhost" || (lIP != nil && (lIP.IsLoopback() || lIP.IsUnspecified()))
 	}
-	if tIP != nil && tIP.IsLoopback() && lIP != nil && (lIP.IsLoopback() || lIP.IsUnspecified()) {
+	if tIP != nil && (tIP.IsLoopback() || tIP.IsUnspecified()) && lIP != nil && (lIP.IsLoopback() || lIP.IsUnspecified()) {
 		return true
 	}
 	return false
+}
+
+// isRemoteLoopbackTarget 拦截非本机客户端经代理访问本机回环地址，
+// 防止 listen=0.0.0.0 时局域网设备借代理绕过 control 端口的回环隔离。
+func isRemoteLoopbackTarget(remoteAddr, target string) bool {
+	if remoteAddr == "" || target == "" {
+		return false
+	}
+	rHost, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		rHost = remoteAddr
+	}
+	rIP := net.ParseIP(strings.Trim(strings.TrimSpace(rHost), "[]"))
+	if rIP == nil || rIP.IsLoopback() {
+		return false
+	}
+	return isLoopbackOrUnspecifiedHost(stripPort(target))
+}
+
+func isLoopbackOrUnspecifiedHost(host string) bool {
+	h := strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
+	h = strings.TrimSuffix(h, ".")
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
 }
 
 func requestHost(r *http.Request) string {
@@ -294,6 +366,10 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request, hs *hostCo
 	}
 	if isSelfTarget(r.Context(), target, "443") {
 		http.Error(w, "tongtu proxy: 不能 CONNECT 到代理自身", http.StatusLoopDetected)
+		return
+	}
+	if isRemoteLoopbackTarget(r.RemoteAddr, target) {
+		http.Error(w, "tongtu proxy: 禁止非本机客户端访问回环地址", http.StatusForbidden)
 		return
 	}
 	if p.mitmMatch(stripPort(target)) {
@@ -326,6 +402,22 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request, hs *hostCo
 	if br != nil && br.Reader != nil && br.Reader.Buffered() > 0 {
 		clientReader = io.MultiReader(br.Reader, client)
 	}
+	p.startTunnelRelay(client, clientReader, up, target, hs)
+}
+
+// onlyReader / onlyWriter 屏蔽 *net.TCPConn 的 WriterTo / ReaderFrom 实现，
+// 避免 io.CopyBuffer 绕过传入的 bufPool 缓冲区并在 genericCopy 中额外分配 32KB。
+type onlyReader struct{ io.Reader }
+type onlyWriter struct{ io.Writer }
+
+func closeWrite(c net.Conn) error {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Close()
+}
+
+func (p *Proxy) startTunnelRelay(client net.Conn, clientReader io.Reader, up net.Conn, target string, hs *hostCounters) {
 	cc := &countingConn{Conn: up, in: &p.c.bytesIn, out: &p.c.bytesOut}
 	if hs == nil {
 		hs = p.hosts.get(target)
@@ -334,31 +426,44 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request, hs *hostCo
 		cc.hostIn, cc.hostOut = &hs.bytesIn, &hs.bytesOut
 		hs.tunnels.Add(1)
 	}
-	up = cc
+	var outConn net.Conn = cc
+	if opts, ok := p.fragmentOptionsFor(stripPort(target)); ok {
+		outConn = &fragmentConn{Conn: cc, opts: opts}
+	}
 	p.c.tunnels.Add(1)
 	p.c.active.Add(1)
 	go func() {
 		defer p.c.active.Add(-1)
-		defer client.Close()
-		defer up.Close()
-		done := make(chan struct{}, 2)
-		go func() {
-			buf := p.bufPool.Get()
-			defer p.bufPool.Put(buf)
-			_, _ = io.CopyBuffer(up, clientReader, buf)
-			_ = up.Close()
-			done <- struct{}{}
-		}()
-		go func() {
-			buf := p.bufPool.Get()
-			defer p.bufPool.Put(buf)
-			_, _ = io.CopyBuffer(client, up, buf)
-			_ = client.Close()
-			done <- struct{}{}
-		}()
-		<-done // 一侧结束即关闭另一侧，使其拷贝随之退出
-		<-done
+		p.relayTunnel(client, clientReader, outConn)
 	}()
+}
+
+// relayTunnel 双向转发已建立的隧道连接：复用 bufPool，一侧正常 EOF 时先半关闭写端，
+// 避免截断对端仍在传输的响应数据。
+func (p *Proxy) relayTunnel(client net.Conn, clientReader io.Reader, up net.Conn) {
+	defer client.Close()
+	defer up.Close()
+	done := make(chan struct{}, 2)
+	go func() {
+		buf := p.bufPool.Get()
+		defer p.bufPool.Put(buf)
+		_, err := io.CopyBuffer(onlyWriter{up}, onlyReader{clientReader}, buf)
+		if err != nil || closeWrite(up) != nil {
+			_ = up.Close()
+		}
+		done <- struct{}{}
+	}()
+	go func() {
+		buf := p.bufPool.Get()
+		defer p.bufPool.Put(buf)
+		_, err := io.CopyBuffer(onlyWriter{client}, onlyReader{up}, buf)
+		if err != nil || closeWrite(client) != nil {
+			_ = client.Close()
+		}
+		done <- struct{}{}
+	}()
+	<-done
+	<-done
 }
 
 func dialRace(ctx context.Context, ips []net.IP, fn func(context.Context, net.IP) (net.Conn, error)) (net.Conn, net.IP, error) {
@@ -475,6 +580,13 @@ func (c *countingConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
 	addBytes(n, c.out, c.hostOut)
 	return n, err
+}
+
+func (c *countingConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return c.Conn.Close()
 }
 
 // addBytes 把一次读写量同时计入总流量与按主机流量（host 可为 nil）。

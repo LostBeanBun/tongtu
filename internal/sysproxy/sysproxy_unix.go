@@ -21,9 +21,11 @@ func disableCorruptState() (Outcome, error) {
 	}
 	host, _, herr := net.SplitHostPort(*live.ProxyServer)
 	if herr != nil || (host != "127.0.0.1" && host != "localhost" && host != "::1") {
+		_ = os.Remove(StatePath())
 		return NotHeld, nil
 	}
 	if addrListening(*live.ProxyServer) {
+		_ = os.Remove(StatePath())
 		return NotHeld, nil
 	}
 	off := uint(0)

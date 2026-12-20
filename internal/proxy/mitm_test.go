@@ -26,6 +26,7 @@ func newMITMTestProxy(t *testing.T, hosts ...string) (*Proxy, *mitm.CA) {
 	must(t, err)
 	p := NewWithLookup(mustRules(t), failLookup(t, "MITM 测试不应触发白名单解析"), discardLog())
 	p.allowLoopback = true
+	p.skipUpstreamVerify = true
 	p.SetLookupAll(func(context.Context, string) []net.IP {
 		return []net.IP{net.IPv4(127, 0, 0, 1)}
 	})
@@ -352,6 +353,7 @@ func TestMITMIPv6LoopbackCandidate(t *testing.T) {
 	must(t, err)
 	p := NewWithLookup(mustRules(t), failLookup(t, "IPv6 反代测试不应触发白名单解析"), discardLog())
 	p.allowLoopback = true
+	p.skipUpstreamVerify = true
 	p.SetLookupAll(func(context.Context, string) []net.IP {
 		return []net.IP{net.ParseIP("::1")}
 	})

@@ -116,23 +116,26 @@ func TestGuardLoopbackBlocksCSRFAndDNSRebinding(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	cases := []struct {
-		name    string
-		method  string
-		host    string
-		headers map[string]string
-		want    int
+		name       string
+		method     string
+		host       string
+		remoteAddr string
+		headers    map[string]string
+		want       int
 	}{
-		{"正常 GET /status", http.MethodGet, "127.0.0.1:19181", nil, http.StatusOK},
-		{"正常 POST 带控制头", http.MethodPost, "127.0.0.1:19181", map[string]string{controlHeader: "1"}, http.StatusOK},
-		{"拒绝 DNS Rebinding 非回环 Host", http.MethodGet, "evil.example:19181", nil, http.StatusForbidden},
-		{"拒绝带 Origin 跨站请求", http.MethodPost, "127.0.0.1:19181", map[string]string{"Origin": "https://evil.example", controlHeader: "1"}, http.StatusForbidden},
-		{"拒绝跨站 Sec-Fetch-Site", http.MethodGet, "127.0.0.1:19181", map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
-		{"拒绝无控制头的 POST CSRF", http.MethodPost, "127.0.0.1:19181", nil, http.StatusForbidden},
+		{"正常 GET /status", http.MethodGet, "127.0.0.1:19181", "127.0.0.1:54321", nil, http.StatusOK},
+		{"正常 POST 带控制头", http.MethodPost, "127.0.0.1:19181", "127.0.0.1:54321", map[string]string{controlHeader: "1"}, http.StatusOK},
+		{"拒绝非回环 RemoteAddr", http.MethodPost, "127.0.0.1:19181", "192.168.1.99:54321", map[string]string{controlHeader: "1"}, http.StatusForbidden},
+		{"拒绝 DNS Rebinding 非回环 Host", http.MethodGet, "evil.example:19181", "127.0.0.1:54321", nil, http.StatusForbidden},
+		{"拒绝带 Origin 跨站请求", http.MethodPost, "127.0.0.1:19181", "127.0.0.1:54321", map[string]string{"Origin": "https://evil.example", controlHeader: "1"}, http.StatusForbidden},
+		{"拒绝跨站 Sec-Fetch-Site", http.MethodGet, "127.0.0.1:19181", "127.0.0.1:54321", map[string]string{"Sec-Fetch-Site": "cross-site"}, http.StatusForbidden},
+		{"拒绝无控制头的 POST CSRF", http.MethodPost, "127.0.0.1:19181", "127.0.0.1:54321", nil, http.StatusForbidden},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, "http://127.0.0.1:19181/shutdown", nil)
 			req.Host = tc.host
+			req.RemoteAddr = tc.remoteAddr
 			for k, v := range tc.headers {
 				req.Header.Set(k, v)
 			}
@@ -142,5 +145,16 @@ func TestGuardLoopbackBlocksCSRFAndDNSRebinding(t *testing.T) {
 				t.Fatalf("status = %d, want %d", rr.Code, tc.want)
 			}
 		})
+	}
+}
+
+func TestProbeControlForeignHTTP404(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	addr := hostPort(t, srv.URL)
+	if got := ProbeControlState(addr); got != PortForeignHTTP {
+		t.Fatalf("返回 404 的第三方 HTTP 服务应报告 PortForeignHTTP，实际 %v", got)
 	}
 }

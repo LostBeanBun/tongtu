@@ -99,8 +99,30 @@ func claimGuard() string {
 	if err != nil {
 		return token
 	}
-	_ = os.WriteFile(guardStatePath(), data, 0o644)
+	_ = writeFileAtomic(guardStatePath(), data, 0o644)
 	return token
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".guard-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func recycleStaleGuard() bool {
@@ -129,10 +151,6 @@ func shouldClaimGuard(foreignLive bool) bool { return !foreignLive }
 func needLateClaim(wantSys, held bool) bool { return wantSys && held && !guardClaimed() }
 
 func releaseGuard() {
-	gi, err := readGuardInfo()
-	if err != nil {
-		return
-	}
 	guard.mu.Lock()
 	token := guard.token
 	if guard.pipeWrite != nil {
@@ -140,6 +158,10 @@ func releaseGuard() {
 		guard.pipeWrite = nil
 	}
 	guard.mu.Unlock()
+	gi, err := readGuardInfo()
+	if err != nil {
+		return
+	}
 	if token == "" || gi.PID != os.Getpid() || gi.Token != token {
 		return
 	}
@@ -254,11 +276,40 @@ func guardNeeded(a *app.App) bool {
 func watchGuard(a *app.App, log *slog.Logger, quit <-chan struct{}) {
 	t := time.NewTicker(1500 * time.Millisecond)
 	defer t.Stop()
+	backoff := time.Duration(0)
+	var nextTry time.Time
 	for {
 		if guardNeeded(a) {
 			armRunOnce(log)
-			startGuard(log)
+			if !guardClaimed() {
+				claimGuard()
+			}
+			guard.mu.Lock()
+			alive := guard.alive
+			guard.mu.Unlock()
+			if !alive && (nextTry.IsZero() || !time.Now().Before(nextTry)) {
+				startGuard(log)
+				guard.mu.Lock()
+				alive = guard.alive
+				guard.mu.Unlock()
+				if alive {
+					backoff = 0
+					nextTry = time.Time{}
+				} else {
+					if backoff == 0 {
+						backoff = 3 * time.Second
+					} else if backoff < time.Minute {
+						backoff *= 2
+						if backoff > time.Minute {
+							backoff = time.Minute
+						}
+					}
+					nextTry = time.Now().Add(backoff)
+				}
+			}
 		} else {
+			backoff = 0
+			nextTry = time.Time{}
 			if shouldDisarmRunOnce() {
 				disarmRunOnce(log)
 			}

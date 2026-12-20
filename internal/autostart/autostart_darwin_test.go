@@ -10,9 +10,6 @@ import (
 )
 
 func TestPlistCommandRoundTripWithSpacesAndXMLCharacters(t *testing.T) {
-	old := runLaunchctl
-	runLaunchctl = func(...string) ([]byte, error) { return nil, nil }
-	t.Cleanup(func() { runLaunchctl = old })
 	path := filepath.Join(t.TempDir(), "agent.plist")
 	want := []string{"/Applications/Tongtu Tools/Tongtu & Helper.app/Contents/MacOS/tongtu", "start", "--hidden"}
 	if err := writePlist(path, "test.agent", want); err != nil {

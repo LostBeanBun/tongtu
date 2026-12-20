@@ -162,6 +162,10 @@ github.com            140.82.112.3 +3      2009ms  249ms    HTTP 200   HTTP 200 
 | `tongtu start` | 启动服务（默认只接管系统代理；反代需先打开，见场景 A / B） |
 | `tongtu stop` | 停止服务并还原系统代理（未运行时也会清理残留） |
 | `tongtu status` | 查看运行状态（含 DNS 统计、按主机流量 Top）；`--json` 输出原始 JSON |
+| `tongtu pause [时长]` | 暂停加速（可选自动恢复时长，如 `15m`、`1h`），进程继续驻留 |
+| `tongtu resume` | 从暂停状态恢复加速 |
+| `tongtu reload` | 立即热重载配置文件中的服务组、自定义域名、反代域名、TLS 分片与日志级别 |
+| `tongtu pac` | 输出本地 PAC 自动代理地址（`--print` 直接打印 PAC 脚本内容） |
 | `tongtu test [域名...]` | 测试解析与连通性；不带参数则测内置清单 |
 | `tongtu config path` | 打印配置文件路径 |
 | `tongtu config check` | 检查配置文件（不启动服务）；`--json` 输出机器可读结果 |
@@ -244,7 +248,7 @@ tongtu autostart status
 
 ```yaml
 version: 5
-listen: 127.0.0.1:19180        # 本地代理监听地址（默认仅本机；改成 0.0.0.0 会共享给整个局域网）
+listen: 127.0.0.1:19180        # 本地混合代理监听地址（同时支持 HTTP/HTTPS 与 SOCKS5，并提供 /proxy.pac）
 control: 127.0.0.1:19181       # 控制 API（仅本机；被别的程序占用时自动换口并写回本文件）
 system_proxy: true             # 启动时接管系统代理（默认开启：无需管理员 / 证书）
 services: [steam, github]      # 启用的服务组
@@ -276,11 +280,22 @@ mitm:
     - raw.githubusercontent.com
     - gist.github.com
     - github.com
+fragment:                      # TLS ClientHello 分片（免装根证书绕过部分 SNI 阻断，与反代互补）
+  enabled: false               # 设为 true 启用；保存即热生效
+  size: 16                     # 单片最大字节数（1-512）
+  interval_ms: 2               # 分片间微间隔（毫秒，0-500）
+  domains:                     # 启用分片的域名（空则作用于全部白名单域名）
+    - '*.steamcommunity.com'
+    - store.steampowered.com
+    - avatars.steamstatic.com
+    - raw.githubusercontent.com
+    - gist.github.com
+    - github.com
 log:
   level: info                  # debug / info / warn / error
   file: ""                     # 空=默认写 %APPDATA%\tongtu\tongtu.log；off/none/- = 不写文件
 custom:                        # 你自己的站点：改完保存即生效（不用重启）
-  domains:                     # 走系统代理模式（浏览器等走系统代理的程序）
+  domains:                     # 走系统代理模式（支持 "*.example.com" 通配与 "!sub.example.com" 排除规则）
     - my.site.com
     - '*.example.com'          # 通配符按域名匹配，直接进代理白名单
   mitm_domains:                # 额外走无 SNI 反代（SNI 被阻断的站点），同时自动进白名单

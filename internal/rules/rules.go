@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 )
 
@@ -31,6 +32,7 @@ var builtin = map[string][]byte{
 
 // Set 是已启用服务的匹配集合。
 type Set struct {
+	mu       sync.RWMutex
 	services []Service
 	custom   []string // 自定义域名（来自配置 custom.domains / custom.mitm_domains）
 	matcher  atomic.Pointer[Matcher]
@@ -66,8 +68,9 @@ func BuiltinIDs() []string {
 	return ids
 }
 
-// AddPatterns 追加自定义域名模式（支持 "*.example.com"，含裸域），用于「加速自己的站点」。
+// AddPatterns 追加自定义域名模式（支持 "*.example.com" 含裸域，以及 "!sub.example.com" 排除规则），用于「加速自己的站点」。
 func (s *Set) AddPatterns(patterns []string) {
+	s.mu.Lock()
 	have := make(map[string]bool, len(s.custom))
 	for _, p := range s.custom {
 		have[normalize(p)] = true
@@ -80,17 +83,23 @@ func (s *Set) AddPatterns(patterns []string) {
 		have[p] = true
 		s.custom = append(s.custom, p)
 	}
+	all := s.patternsLocked()
+	s.mu.Unlock()
 	// 追加后整体重编译，匹配路径不需要再加锁。
-	s.matcher.Store(NewMatcher(s.patterns()))
+	s.matcher.Store(NewMatcher(all))
 }
 
 // CustomPatterns 返回自定义模式的副本（界面展示与测试用）。
 func (s *Set) CustomPatterns() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return append([]string(nil), s.custom...)
 }
 
 // Services 返回已启用服务的副本。
 func (s *Set) Services() []Service {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return append([]Service(nil), s.services...)
 }
 
@@ -99,22 +108,15 @@ func (s *Set) Match(host string) bool {
 	return s.cachedMatcher().Match(host)
 }
 
-// MatchPatterns 判断 host（不含端口）是否命中任一通配模式（支持 "*.example.com"）。
+// MatchPatterns 判断 host（不含端口）是否命中任一通配模式（支持 "*.example.com" 与 "!排除"）。
 func MatchPatterns(host string, patterns []string) bool {
-	host = normalize(host)
-	if host == "" {
-		return false
-	}
-	for _, pattern := range patterns {
-		if matchPattern(host, pattern) {
-			return true
-		}
-	}
-	return false
+	return NewMatcher(patterns).Match(host)
 }
 
 // Hosts 返回去重后的预热主机名（保持规则内顺序）。
 func (s *Set) Hosts() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	seen := make(map[string]bool)
 	var out []string
 	add := func(h string) {
@@ -131,7 +133,7 @@ func (s *Set) Hosts() []string {
 		}
 	}
 	for _, p := range s.custom {
-		if !strings.Contains(p, "*") {
+		if !strings.Contains(p, "*") && !strings.HasPrefix(p, "!") {
 			add(p)
 		}
 	}
@@ -141,13 +143,4 @@ func (s *Set) Hosts() []string {
 func normalize(h string) string {
 	h = strings.ToLower(strings.TrimSpace(h))
 	return strings.TrimSuffix(h, ".")
-}
-
-func matchPattern(host, pattern string) bool {
-	pattern = normalize(pattern)
-	if strings.HasPrefix(pattern, "*.") {
-		base := pattern[2:]
-		return host == base || strings.HasSuffix(host, "."+base)
-	}
-	return host == pattern
 }

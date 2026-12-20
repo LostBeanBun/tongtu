@@ -45,16 +45,36 @@ func desktopPath(name string) (string, error) {
 }
 
 func writeDesktop(path, name, cmdLine string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	// XDG Desktop Entry 规范：Exec 中字面 % 需写成 %%。
+	escaped := strings.ReplaceAll(cmdLine, "%", "%%")
 	content := "[Desktop Entry]\n" +
 		"Type=Application\n" +
 		"Name=" + name + "\n" +
-		"Exec=" + cmdLine + "\n" +
+		"Exec=" + escaped + "\n" +
 		"Terminal=false\n" +
 		"X-GNOME-Autostart-enabled=true\n"
-	return os.WriteFile(path, []byte(content), 0o644)
+	f, err := os.CreateTemp(dir, ".desktop-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(0o644); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
 }
 
 func readDesktopExec(path string) (string, error) {

@@ -242,6 +242,7 @@ func TestMITMStripsSNI(t *testing.T) {
 	must(t, err)
 	p := NewWithLookup(mustRules(t), failLookup(t, "MITM 路径不应触发白名单解析"), discardLog())
 	p.allowLoopback = true
+	p.skipUpstreamVerify = true
 	p.SetLookupAll(func(ctx context.Context, host string) []net.IP {
 		return []net.IP{net.IPv4(127, 0, 0, 1)}
 	})
@@ -326,6 +327,7 @@ func TestMITMRuntimeToggle(t *testing.T) {
 	must(t, err)
 	p := NewWithLookup(mustRules(t), failLookup(t, "停用反代后按白名单隧道"), discardLog())
 	p.allowLoopback = true
+	p.skipUpstreamVerify = true
 	p.SetLookupAll(func(context.Context, string) []net.IP { return []net.IP{net.IPv4(127, 0, 0, 1)} })
 	p.EnableMITM(ca, func(h string) bool { return h == "steamcommunity.com" })
 	check(t, p.MITMEnabled(), "EnableMITM 之后应报告已启用")
@@ -382,6 +384,7 @@ func TestMITMStripsAltSvc(t *testing.T) {
 	must(t, err)
 	p := NewWithLookup(mustRules(t), failLookup(t, "MITM 路径不应触发白名单解析"), discardLog())
 	p.allowLoopback = true
+	p.skipUpstreamVerify = true
 	p.SetLookupAll(func(context.Context, string) []net.IP { return []net.IP{net.IPv4(127, 0, 0, 1)} })
 	p.EnableMITM(ca, func(h string) bool { return h == "steamcommunity.com" })
 	px := httptest.NewServer(p)

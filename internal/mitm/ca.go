@@ -132,6 +132,10 @@ func fromPEM(certPEM, keyPEM []byte) (*CA, error) {
 	if err != nil {
 		return nil, fmt.Errorf("解析 CA 私钥失败: %w", err)
 	}
+	pub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || !pub.Equal(&key.PublicKey) {
+		return nil, fmt.Errorf("CA 证书与私钥不匹配")
+	}
 	return &CA{cert: cert, key: key, pem: certPEM, leafs: map[string]*tls.Certificate{}}, nil
 }
 
@@ -141,8 +145,9 @@ func (ca *CA) Leaf(host string) (*tls.Certificate, error) {
 	if host == "" {
 		return nil, fmt.Errorf("空主机名")
 	}
+	now := time.Now()
 	ca.mu.RLock()
-	if c, ok := ca.leafs[host]; ok {
+	if c, ok := ca.leafs[host]; ok && leafValidAt(c, now) {
 		ca.mu.RUnlock()
 		return c, nil
 	}
@@ -159,8 +164,8 @@ func (ca *CA) Leaf(host string) (*tls.Certificate, error) {
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
 		Subject:               pkix.Name{CommonName: host},
-		NotBefore:             time.Now().Add(-24 * time.Hour),
-		NotAfter:              time.Now().Add(397 * 24 * time.Hour),
+		NotBefore:             now.Add(-24 * time.Hour),
+		NotAfter:              now.Add(397 * 24 * time.Hour),
 		DNSNames:              []string{host},
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
@@ -178,11 +183,21 @@ func (ca *CA) Leaf(host string) (*tls.Certificate, error) {
 	}
 	ca.mu.Lock()
 	defer ca.mu.Unlock()
-	if c, ok := ca.leafs[host]; ok {
+	if c, ok := ca.leafs[host]; ok && leafValidAt(c, time.Now()) {
 		return c, nil
 	}
 	ca.rememberLeafLocked(host, leaf)
 	return leaf, nil
+}
+
+func leafValidAt(c *tls.Certificate, now time.Time) bool {
+	if c == nil {
+		return false
+	}
+	if c.Leaf == nil {
+		return true
+	}
+	return c.Leaf.NotAfter.After(now.Add(24 * time.Hour))
 }
 
 // rememberLeafLocked 写入叶证书缓存；满时按签发顺序淘汰最旧的一条（调用方需持有 ca.mu）。
@@ -250,10 +265,6 @@ func Install(ca *CA) error {
 
 // Uninstall 将 CA 从受信任根证书存储移除（幂等）。
 func Uninstall(ca *CA) error {
-	ok, err := Installed(ca)
-	if err != nil || !ok {
-		return nil
-	}
 	return uninstallPlatform(ca)
 }
 

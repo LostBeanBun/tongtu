@@ -26,6 +26,35 @@
 | `0.x.y` | 功能成型但未定稿 | 新增功能抬 minor，修复抬 patch；配置版本号（`config.yaml` 的 `version`）变更时会先备份、再保留用户设置升级 |
 | `1.0.0` | 可发布 | 配置格式与命令行为向后兼容；破坏性变更必须抬 major 并在本文件写明迁移方法 |
 
+## [1.4.0] - 2026-12-20
+
+> 主题：**混合代理、免证书 TLS 分片、PAC 分流与全平台安全质量加固**——同端口新增 SOCKS5 与 `/proxy.pac`，
+> 引入零证书 TLS ClientHello 分片与规则排除语法，新增 CLI 运维子命令，并全面修复跨平台安全、并发与交互缺陷。
+
+### 新增
+
+- **单端口混合协议（HTTP/HTTPS + SOCKS5）**：同一个 `listen` 端口（默认 `127.0.0.1:19180`）通过首字节窥探自动支持 HTTP/HTTPS 代理与 RFC 1928 SOCKS5（无认证 `CONNECT`，支持域名/IPv4/IPv6），共享白名单 DoH 解析、流量统计与 TLS 分片能力，Steam 客户端、Git SSH 与 `ALL_PROXY=socks5h://` 开箱即用。
+- **免证书 TLS ClientHello 分片**：新增 `fragment` 配置段（`enabled`、`size`、`interval_ms`、`domains`，支持热重载），对命中域名且未走 MITM 的加密隧道将首包 ClientHello 按 RFC 5246/8446 拆分为多个标准 TLS Handshake 记录发送，无需安装根证书、完整保留端到端证书校验。
+- **动态 PAC 自动代理端点**：本地代理端口与控制端口均提供 `GET /proxy.pac`，根据当前服务组、自定义域名与排除规则实时生成 `FindProxyForURL` 脚本；新增 `tongtu pac`（`--print`）命令。
+- **CLI 与控制 API 运维命令**：控制 API 新增 `POST /pause`、`POST /resume`、`POST /reload`、`GET /proxy.pac`；CLI 新增 `tongtu pause [时长]`、`tongtu resume`、`tongtu reload`、`tongtu pac`。
+- **规则排除与服务组补全**：域名规则支持 `!sub.example.com` / `!*.sub.example.com` 排除语法；补全 Steam Akamai CDN（`steamcdn-a.akamaihd.net`、`steamuserimages-a.akamaihd.net`、`steamstore-a.akamaihd.net`、`steambroadcast.akamaized.net`）及 `githubcopilot.com` / `*.githubcopilot.com`。
+- **跨平台版本脚本与常规 CI**：新增 Unix 版 `bump.sh` 与三平台 `.github/workflows/ci.yml`（Linux / macOS / Windows 自动执行 `gofmt`、`go vet`、`go test -race`）。
+
+### 安全与稳定性修复
+
+- **MITM 出站证书链校验与非 TLS 回落**：无 SNI 反代出站连接新增 `VerifyConnection` 校验上游证书链与有效期（不再接受任意自签/伪造证书）；隧道首包非 TLS 流量（如 `github.com:22` SSH）自动平滑回落为普通透传。
+- **控制 API 与代理回环隔离加固**：`control` 端口在 `config.Validate` 与 `control.Server.Start` 双重强制回环监听，`guardLoopback` 新增 `RemoteAddr` 回环 IP 校验与 CSRF / DNS Rebinding 防护；非回环客户端经代理访问 `localhost`/回环地址统一拦截返回 403；`isSelfTarget` 拦截 `0.0.0.0`/`::` 自环；外部 `remote_hosts` 过滤私网 IP。
+- **解析器并发与负缓存修复**：修复 `Resolver.Reset()` 与并发 `Lookup`/`LookupAllUncached` 的数据竞争，引入代际号 `gen` 丢弃跨代在途回写；修复 `LookupAll` 旁路负缓存与纯 hosts 命中时 `TTL=0` 写入即过期的问题；DoH 直连绕过环境代理、支持多别名 hosts 并跳过非法记录。
+- **代理连接复用与半关闭语义**：修复 `handleConnect` 中 `*net.TCPConn` 绕过 `bufPool` 的问题，并透传 `CloseWrite()` 保留 TCP 半关闭语义；`countingTransport` 保留 `http.NoBody` 与 101 WebSocket 升级。
+- **根证书管理跨平台修复**：macOS `security add-trusted-cert` 移除 `-d` 真正装入当前用户登录钥匙串，卸载加 `-t` 清理信任设置并修正 CommonName 匹配；Linux 移除命令注入隐患、`pkexec` 失败回退 `sudo -n`、`certutil` 增加超时；`mitm.Uninstall` 不再吞错或因失信跳过清理；校验 CA 公私钥匹配与叶证书有效期。
+- **App 状态机、自愈与系统代理修复**：通配监听地址（`0.0.0.0` / `::` / `:port`）在探活与系统代理写入时规范化为回环地址，消除 Windows 15 秒误判假死循环；`App` 独立跟踪已写入系统的 `sysAddr` 防止换口失败后无法还原；修复 `SetMode` 外部接管状态清理与失败错误落盘、`resumeLocked`/`autoResume` 失败重试失效与 `pauseGen` TOCTOU 竞态、`PauseFor(0)` 未清定时器；`sysproxy` 状态文件改用 `os.CreateTemp` 原子落盘，修复 `Retarget` 写回旧端口与损坏状态永不清理问题，新增短 TTL 缓存消除 macOS `networksetup` 风暴，Linux 合并绕过列表并补齐 HTTPS-only 检测。
+- **自启、剪贴板、更新与自检修复**：修复 macOS 关闭自启/清理自愈时 `launchctl bootout` 误杀当前运行进程的问题，修正 LaunchAgent 不立即 `bootstrap` 拉起重复实例；Linux `.desktop` 原子写入并转义 `%`；Windows 剪贴板改用原生 Win32 Clipboard API（摆脱 PowerShell 阻塞），Linux `wl-copy`/`xsel`/`xclip` 全部脱离管道防 5s 超时；更新检查按 SemVer 2.0.0 逐段比较预发布版本、严格校验 `github.com` 仓库链接、运行时自动优先经本地代理检查；`selfcheck` 并行测直连与经代理，避免直连超时饿死代理测试预算。
+- **Windows / macOS / Linux CLI 与桌面交互修复**：
+  - Windows 恢复 `ensureConsole()`，修复 `-H windowsgui` 在终端执行 CLI 命令无输出与误弹窗；日志窗口设置 `EM_SETLIMITTEXT` 修复 30KB 截断卡死、改为 `PostMessageW` 异步刷新日志并修复 `renderAll()` 自死锁；`openPath` 改用 `ShellExecuteW` 消除 `cmd /c start` 注入风险；
+  - macOS 修复 `--no-tray` 主队列泄漏、`NSGlassEffectView` KVC 加 `@try/@catch`、退出清零 `gUIReady` 防 `tt_alert` 死锁、`gModal` 嵌套计数、面板 `y` 坐标钳位、状态更新去重、AppleScript `\r` 转义与取消误判；Linux `zenity` 增加 `--no-markup` 与错误图标区分；
+  - `tongtu config check` 改为只读加载（不创建缺失文件、不原地迁移、完整检出非法 DNS 参数，且 `--json` 失败不污染 stderr）；`tongtu stop` 10 秒超时返回明确错误；`guard` 原子写状态、启动失败回滚与退避重启；`openLogFile` 自动创建父目录；
+  - 修复 `bump.ps1` / `tools/release-notes.ps1` UTF-8 BOM 问题，改进 `build.sh` / `build.ps1` 支持非根目录执行并为 `Tongtu.app` 生成 `AppIcon.icns`，Release 打包设置 `COPYFILE_DISABLE=1` 并补齐多平台下载校验说明。
+
 ## [1.3.0] - 2026-12-14
 
 > 主题：**运行期稳健性**——自检并发、缓存有界、日志级别热生效，并提醒非回环监听风险。

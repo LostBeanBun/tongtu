@@ -43,6 +43,7 @@ type Status struct {
 	MITM            bool              `json:"mitm"`                 // 无 SNI 反代是否启用
 	WantMITM        bool              `json:"want_mitm"`            // 配置是否期望启用无 SNI 反代
 	MITMNote        string            `json:"mitm_note,omitempty"`  // 反代未启用的原因（启用时为空）
+	Fragment        bool              `json:"fragment,omitempty"`   // TLS ClientHello 分片是否启用
 	Paused          bool              `json:"paused"`               // 是否处于「一键暂停」（进程仍在，对外影响已撤回）
 	PauseUntil      int64             `json:"pause_until,omitempty"`
 	PauseRemainSec  int64             `json:"pause_remain_sec,omitempty"`
@@ -85,6 +86,7 @@ type App struct {
 	ln             net.Listener
 	srv            *http.Server
 	sysSaved       *sysproxy.Values
+	sysAddr        string // 实际写入系统代理的地址（与 ln.Addr 解耦，防止自愈换口失败后丢失还原凭证）
 	sysOn          bool
 	wantSysProxy   bool
 	startedAt      time.Time
@@ -123,6 +125,7 @@ func New(opts Options) *App {
 	if opts.MITMCA != nil {
 		a.configureMITM(opts.MITMCA)
 	}
+	a.configureFragmentLocked()
 	return a
 }
 
@@ -139,6 +142,26 @@ func (a *App) configureMITM(ca *mitm.CA) {
 	matcher := rules.NewMatcher(a.cfg.MITMPatterns())
 	a.px.EnableMITM(ca, matcher.Match)
 	a.mitmCa, a.mitmNote = ca, ""
+}
+
+func (a *App) configureFragmentLocked() {
+	if a.cfg == nil || !a.cfg.Fragment.Enabled {
+		a.px.DisableFragment()
+		return
+	}
+	opts := proxy.FragmentOptions{
+		Size:     a.cfg.Fragment.Size,
+		Interval: time.Duration(a.cfg.Fragment.IntervalMs) * time.Millisecond,
+	}
+	var match func(string) bool
+	if len(a.cfg.Fragment.Domains) > 0 {
+		m := rules.NewMatcher(a.cfg.Fragment.Domains)
+		match = m.Match
+	} else if a.rs != nil {
+		rs := a.rs
+		match = rs.Match
+	}
+	a.px.EnableFragment(opts, match)
 }
 
 func (a *App) warmHosts() []string {
@@ -213,8 +236,8 @@ func (a *App) Shutdown(ctx context.Context) error {
 	cancel := a.cancel
 	srv := a.srv
 	sysOn, saved := a.sysOn, a.sysSaved
-	addr := a.proxyAddr()
-	a.sysOn, a.sysSaved = false, nil
+	addr := a.sysHeldAddrLocked()
+	a.sysOn, a.sysSaved, a.sysAddr = false, nil, ""
 	a.health.State = HealthStopped
 	a.health.Reason = ""
 	a.health.CheckedAt = time.Now()
@@ -257,22 +280,34 @@ func (a *App) SetMode(sys bool) error {
 	a.wantSysProxy = sys
 	var errs []error
 	held := a.sysProxyHeld()
+	changed := false
 	if sys && !held {
 		if err := a.takeSysProxyLocked(); err != nil {
 			errs = append(errs, err)
-		}
-	} else if !sys && held {
-		if err := a.releaseSysProxy(a.sysSaved, a.proxyAddr(), "系统代理刚刚被其他程序接管，未还原（避免覆盖对方的设置）"); err != nil {
-			errs = append(errs, err)
 		} else {
-			a.sysOn, a.sysSaved = false, nil
+			changed = true
+		}
+	} else if !sys {
+		if held {
+			if err := a.releaseSysProxy(a.sysSaved, a.sysHeldAddrLocked(), "系统代理刚刚被其他程序接管，未还原（避免覆盖对方的设置）"); err != nil {
+				errs = append(errs, err)
+			} else {
+				a.sysOn, a.sysSaved, a.sysAddr = false, nil, ""
+				changed = true
+			}
+		} else if a.sysOn {
+			// 系统代理已被外部接管或手动关闭：清掉本实例接管记录，避免健康检查永久降级。
+			a.sysOn, a.sysSaved, a.sysAddr = false, nil, ""
+			changed = true
 		}
 	}
-	if sys != held {
-		a.cfg.SystemProxy = sys
-		a.saveConfigLocked()
+	if len(errs) == 0 {
+		if changed || a.cfg.SystemProxy != sys {
+			a.cfg.SystemProxy = sys
+			a.saveConfigLocked()
+		}
+		a.unpauseLocked(sys, false)
 	}
-	a.unpauseLocked(sys, false)
 	return errors.Join(errs...)
 }
 
@@ -360,9 +395,10 @@ func (a *App) applyRulesLocked(rs *rules.Set, svcIDs []string, custom config.Cus
 	if a.mitmCa != nil {
 		a.configureMITM(a.mitmCa)
 	}
+	a.configureFragmentLocked()
 }
 
-// ReloadRules 重新应用配置文件里的「服务组 / 自定义站点 / 反代域名」，返回是否真的发生了变化。
+// ReloadRules 重新应用配置文件里的「服务组 / 自定义站点 / 反代域名 / TLS 分片」，返回是否真的发生了变化。
 func (a *App) ReloadRules(next *config.Config) (bool, error) {
 	if next == nil {
 		return false, fmt.Errorf("配置为空")
@@ -377,8 +413,18 @@ func (a *App) ReloadRules(next *config.Config) (bool, error) {
 	if err := a.checkRunningLocked(); err != nil {
 		return false, err
 	}
-	if equalStrings(a.svcIDs, next.Services) && equalStrings(a.cfg.ProxyPatterns(), next.ProxyPatterns()) && equalStrings(a.cfg.MITMPatterns(), next.MITMPatterns()) {
+	fragSame := a.cfg.Fragment.Enabled == next.Fragment.Enabled &&
+		a.cfg.Fragment.Size == next.Fragment.Size &&
+		a.cfg.Fragment.IntervalMs == next.Fragment.IntervalMs &&
+		equalStrings(a.cfg.Fragment.Domains, next.Fragment.Domains)
+	if fragSame && equalStrings(a.svcIDs, next.Services) && equalStrings(a.cfg.ProxyPatterns(), next.ProxyPatterns()) && equalStrings(a.cfg.MITMPatterns(), next.MITMPatterns()) {
 		return false, nil
+	}
+	a.cfg.Fragment = config.FragmentConfig{
+		Enabled:    next.Fragment.Enabled,
+		Size:       next.Fragment.Size,
+		IntervalMs: next.Fragment.IntervalMs,
+		Domains:    append([]string(nil), next.Fragment.Domains...),
 	}
 	a.applyRulesLocked(rs, next.Services, next.Custom, next.MITM.Domains)
 	return true, nil
@@ -402,12 +448,12 @@ func (a *App) stopAllLocked() error {
 	if err := a.checkRunningLocked(); err != nil {
 		return err
 	}
-	if a.paused.active() {
-		return nil
-	}
 	a.pauseGen++
 	a.pauseUntil = time.Time{}
 	a.stopPauseTimerLocked()
+	if a.paused.active() {
+		return nil
+	}
 	p := &pauseState{sys: a.sysOn && a.sysProxyHeld(), mitm: a.mitmCa != nil}
 	if !p.active() {
 		a.paused = nil
@@ -418,11 +464,11 @@ func (a *App) stopAllLocked() error {
 		_ = a.disableMITMLocked()
 	}
 	if p.sys && a.sysOn {
-		if err := a.releaseSysProxy(a.sysSaved, a.proxyAddr(), "系统代理已被其他程序接管，暂停时未还原（避免覆盖对方的设置）"); err != nil {
+		if err := a.releaseSysProxy(a.sysSaved, a.sysHeldAddrLocked(), "系统代理已被其他程序接管，暂停时未还原（避免覆盖对方的设置）"); err != nil {
 			errs = append(errs, err)
 			p.sys = false
 		} else {
-			a.sysOn, a.sysSaved = false, nil
+			a.sysOn, a.sysSaved, a.sysAddr = false, nil, ""
 		}
 	}
 	a.paused = p
@@ -449,6 +495,7 @@ func (a *App) resumeLocked(trigger string) error {
 		a.paused = nil
 		return nil
 	}
+	remaining := &pauseState{}
 	var errs []error
 	if p.mitm && a.mitmCa == nil {
 		ca, err := mitm.LoadOrCreate(config.Dir())
@@ -463,7 +510,12 @@ func (a *App) resumeLocked(trigger string) error {
 	if p.sys && !a.sysOn {
 		if err := a.takeSysProxyLocked(); err != nil {
 			errs = append(errs, err)
+			remaining.sys = true
 		}
+	}
+	if remaining.active() {
+		a.paused = remaining
+		return errors.Join(errs...)
 	}
 	a.paused = nil
 	a.log.Info("已恢复加速", "trigger", trigger)
@@ -504,7 +556,7 @@ func (a *App) mergedConfigLocked(path string) *config.Config {
 	}
 	merged := *disk
 	merged.SystemProxy = a.cfg.SystemProxy
-	merged.MITM = a.cfg.MITM
+	merged.MITM.Enabled = a.cfg.MITM.Enabled
 	merged.MITM.Domains = append([]string(nil), a.cfg.MITM.Domains...)
 	merged.Services = append([]string(nil), a.cfg.Services...)
 	merged.Custom = config.CustomConfig{
@@ -516,12 +568,20 @@ func (a *App) mergedConfigLocked(path string) *config.Config {
 
 // takeSysProxyLocked 接管系统代理并记录原值；调用方需持有 a.mu。
 func (a *App) takeSysProxyLocked() error {
-	saved, err := sysEnable(a.proxyAddr())
+	addr := a.proxyAddr()
+	saved, err := sysEnable(addr)
 	if err != nil {
 		return err
 	}
-	a.sysSaved, a.sysOn = saved, true
+	a.sysSaved, a.sysAddr, a.sysOn = saved, addr, true
 	return nil
+}
+
+func (a *App) sysHeldAddrLocked() string {
+	if a.sysAddr != "" {
+		return a.sysAddr
+	}
+	return a.proxyAddr()
 }
 
 // releaseSysProxy 还原系统代理；若已被其他程序接管只提示、不覆盖对方设置。
@@ -540,7 +600,7 @@ func (a *App) sysProxyHeld() bool {
 	if !a.sysOn {
 		return false
 	}
-	held, err := sysHeld(a.proxyAddr())
+	held, err := sysHeld(a.sysHeldAddrLocked())
 	if err != nil {
 		a.log.Debug("读取系统代理状态失败，按仍持有处理", "err", err)
 		return true
@@ -580,7 +640,7 @@ func (a *App) SaveConfig() error {
 func (a *App) Status() Status {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	st := Status{Running: a.runningLocked(), SystemProxy: a.sysOn && a.sysProxyHeld(), WantSystemProxy: a.wantSysProxy, MITM: a.mitmCa != nil, WantMITM: a.cfg.MITM.Enabled, MITMNote: a.mitmNote, Services: append([]string(nil), a.svcIDs...), Paused: a.paused.active(), DNS: a.res.Health(), DNSStats: a.res.Stats(), Health: a.health, Proxy: a.px.Snapshot()}
+	st := Status{Running: a.runningLocked(), SystemProxy: a.sysOn && a.sysProxyHeld(), WantSystemProxy: a.wantSysProxy, MITM: a.mitmCa != nil, WantMITM: a.cfg.MITM.Enabled, MITMNote: a.mitmNote, Fragment: a.px.FragmentEnabled(), Services: append([]string(nil), a.svcIDs...), Paused: a.paused.active(), DNS: a.res.Health(), DNSStats: a.res.Stats(), Health: a.health, Proxy: a.px.Snapshot()}
 	if a.sysOn && !st.SystemProxy {
 		st.ProxyNote = proxyLossNote(sysLive())
 	}
@@ -613,9 +673,38 @@ func (a *App) ProxyAddr() string {
 
 func (a *App) proxyAddr() string {
 	if a.ln != nil {
-		return a.ln.Addr().String()
+		return localDialAddr(a.ln.Addr().String())
 	}
-	return a.cfg.Listen
+	return localDialAddr(a.cfg.Listen)
+}
+
+// localDialAddr 将 0.0.0.0:port / :port / [::]:port 规范化为本机可拨号的回环地址，
+// 避免 Windows 对通配地址拨号报 WSAEADDRNOTAVAIL 导致健康检查死循环与系统代理不可用。
+func localDialAddr(addr string) string {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil || port == "" {
+		return addr
+	}
+	switch host {
+	case "", "0.0.0.0":
+		return net.JoinHostPort("127.0.0.1", port)
+	case "::":
+		return net.JoinHostPort("::1", port)
+	default:
+		return net.JoinHostPort(host, port)
+	}
+}
+
+// PACScript 根据当前启用的服务组与自定义规则生成动态 PAC 自动代理脚本。
+func (a *App) PACScript() string {
+	a.mu.Lock()
+	rs := a.rs
+	addr := a.proxyAddr()
+	a.mu.Unlock()
+	if rs == nil {
+		return "function FindProxyForURL(url, host) { return \"DIRECT\"; }\n"
+	}
+	return rs.GeneratePAC(addr)
 }
 
 // RecoverStale 清理上一次异常退出（崩溃/强杀）遗留的系统代理状态。
@@ -794,11 +883,7 @@ func removeString(list []string, s string) []string {
 
 var (
 	hookMu          sync.Mutex
-	pauseExpireHook = func(a *App) error {
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		return a.resumeLocked("定时暂停到期")
-	}
+	pauseExpireHook func(*App) error // nil 表示走内置加锁恢复路径，消除 TOCTOU
 	autoResumeRetry = time.Minute
 )
 
@@ -855,18 +940,31 @@ func (a *App) PauseFor(d time.Duration) error {
 }
 
 func (a *App) autoResume(gen int64) {
+	hook, retry := currentHooks()
 	a.mu.Lock()
 	if gen != a.pauseGen || !a.paused.active() {
 		a.mu.Unlock()
 		return
 	}
 	a.pauseGen++
+	nextGen := a.pauseGen
 	a.pauseUntil = time.Time{}
+	if hook == nil {
+		err := a.resumeLocked("定时暂停到期")
+		if err != nil && a.paused.active() {
+			a.armAutoResumeLocked(retry)
+			a.mu.Unlock()
+			a.log.Warn("定时暂停到期，自动恢复未完全成功，稍后自动重试", "err", err, "retry", retry.String())
+			return
+		}
+		a.mu.Unlock()
+		a.CheckHealth()
+		return
+	}
 	a.mu.Unlock()
-	hook, retry := currentHooks()
 	if err := hook(a); err != nil {
 		a.mu.Lock()
-		if a.paused.active() {
+		if a.pauseGen == nextGen && a.paused.active() {
 			a.armAutoResumeLocked(retry)
 		}
 		a.mu.Unlock()
@@ -1074,24 +1172,31 @@ func (a *App) restartProxyLocked() error {
 	if a.stopped {
 		return nil
 	}
+	oldListen := a.cfg.Listen
+	if a.ln != nil {
+		oldListen = a.ln.Addr().String()
+	}
 	oldAddr := a.proxyAddr()
 	if a.srv != nil {
 		_ = a.srv.Close()
 	}
-	ln, err := a.listenProxyLocked(oldAddr)
+	ln, err := a.listenProxyLocked(oldListen)
 	if err != nil {
-		return fmt.Errorf("重新监听 %s 失败: %w", oldAddr, err)
+		return fmt.Errorf("重新监听 %s 失败: %w", oldListen, err)
 	}
 	a.serveProxyLocked(ln)
-	newAddr := ln.Addr().String()
+	newAddr := localDialAddr(ln.Addr().String())
 	if newAddr != oldAddr {
 		a.log.Warn("代理监听已重新绑定", "旧", oldAddr, "新", newAddr)
 	}
 	if a.sysOn {
 		if changed, rerr := sysRetarget(newAddr); rerr != nil {
-			a.log.Warn("系统代理换口失败（注册表可能仍指向旧端口）", "err", rerr)
-		} else if changed {
-			a.log.Info("系统代理已跟随代理端口更新", "addr", newAddr)
+			a.log.Warn("系统代理换口失败（系统设置可能仍指向旧端口）", "err", rerr)
+		} else {
+			a.sysAddr = newAddr
+			if changed {
+				a.log.Info("系统代理已跟随代理端口更新", "addr", newAddr)
+			}
 		}
 	}
 	return nil
@@ -1112,9 +1217,10 @@ func (a *App) listenProxyLocked(addr string) (net.Listener, error) {
 
 func (a *App) serveProxyLocked(ln net.Listener) {
 	srv := &http.Server{Handler: a.px, ReadHeaderTimeout: 15 * time.Second}
+	mixed := a.px.WrapListener(ln)
 	a.ln, a.srv = ln, srv
 	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := srv.Serve(mixed); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			a.log.Error("代理服务异常退出", "err", err)
 		}
 	}()
@@ -1139,15 +1245,19 @@ func (a *App) RecoverNetwork(reason string) error {
 	var errs []error
 	a.mu.Lock()
 	if a.sysOn {
-		addr := a.proxyAddr()
-		if held, err := sysHeld(addr); err != nil {
+		heldAddr := a.sysHeldAddrLocked()
+		targetAddr := a.proxyAddr()
+		if held, err := sysHeld(heldAddr); err != nil {
 			a.log.Debug("网络恢复：读取系统代理状态失败", "err", err)
 		} else if !held {
 			a.log.Warn("网络恢复：系统代理已被其他程序接管，保持不覆盖")
-		} else if changed, rerr := sysRetarget(addr); rerr != nil {
+		} else if changed, rerr := sysRetarget(targetAddr); rerr != nil {
 			errs = append(errs, fmt.Errorf("更新系统代理地址: %w", rerr))
-		} else if changed {
-			a.log.Info("网络恢复：系统代理地址已更新", "addr", addr)
+		} else {
+			a.sysAddr = targetAddr
+			if changed {
+				a.log.Info("网络恢复：系统代理地址已更新", "addr", targetAddr)
+			}
 		}
 	}
 	a.lastRecover = time.Now()

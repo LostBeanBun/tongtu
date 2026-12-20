@@ -1,4 +1,4 @@
-# build.ps1 — 编译 Tongtu（Windows x64 单文件）
+﻿# build.ps1 — 编译 Tongtu（Windows x64 单文件）
 # 用法:
 #   .\build.ps1                 # 版本号自动读取仓库根目录的 VERSION
 #   .\build.ps1 -Version 0.2.0  # 临时指定版本号（不改 VERSION 文件）
@@ -38,11 +38,19 @@ $env:GOOS = "windows"
 $env:GOARCH = "amd64"
 $env:CGO_ENABLED = "0"
 
-New-Item -ItemType Directory -Force -Path (Split-Path $Output) | Out-Null
+$outDir = Split-Path -Parent $Output
+if ($outDir) {
+    New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+}
 
 Write-Host "编译中（v$Version）..." -ForegroundColor Cyan
-go build -trimpath -ldflags "-s -w -H windowsgui -X main.Version=$Version" -o $Output .\cmd\tongtu
-if ($LASTEXITCODE -ne 0) { throw "编译失败" }
+Push-Location $PSScriptRoot
+try {
+    go build -trimpath -ldflags "-s -w -H windowsgui -X main.Version=$Version" -o $Output .\cmd\tongtu
+    if ($LASTEXITCODE -ne 0) { throw "编译失败" }
+} finally {
+    Pop-Location
+}
 
 $f = Get-Item $Output
 Write-Host ("编译完成: {0}" -f $f.FullName) -ForegroundColor Green

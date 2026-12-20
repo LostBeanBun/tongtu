@@ -26,13 +26,18 @@ func Copy(text string) error {
 		}
 		var candidates []tool
 		if os.Getenv("WAYLAND_DISPLAY") != "" {
-			candidates = append(candidates, tool{"wl-copy", nil})
+			candidates = append(candidates,
+				tool{"wl-copy", nil},
+				tool{"xclip", []string{"-selection", "clipboard"}},
+				tool{"xsel", []string{"--clipboard", "--input"}},
+			)
+		} else {
+			candidates = append(candidates,
+				tool{"xclip", []string{"-selection", "clipboard"}},
+				tool{"xsel", []string{"--clipboard", "--input"}},
+				tool{"wl-copy", nil},
+			)
 		}
-		candidates = append(candidates,
-			tool{"xclip", []string{"-selection", "clipboard"}},
-			tool{"xsel", []string{"--clipboard", "--input"}},
-			tool{"wl-copy", nil},
-		)
 		var lastErr error
 		for _, c := range candidates {
 			path, err := exec.LookPath(c.name)
@@ -58,9 +63,10 @@ func runClipboardCmd(name string, args []string, text string) error {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdin = strings.NewReader(text)
-	// xclip 会派生后台进程持有 X11 剪贴板选区并继承 stdout/stderr 管道，
-	// 用 CombinedOutput 会一直阻塞等待 EOF；因此对 xclip 不接管道，直接 Run。
-	if filepath.Base(name) == "xclip" {
+	// xclip / xsel / wl-copy 均可能派生后台进程持有剪贴板选区并继承 stdout/stderr 管道，
+	// 用 CombinedOutput 会一直阻塞等待 EOF 直到超时；对这些工具不接管道直接 Run。
+	switch filepath.Base(name) {
+	case "xclip", "xsel", "wl-copy":
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("%s 写入剪贴板失败: %w", name, err)
 		}

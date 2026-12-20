@@ -72,6 +72,8 @@ func osascriptMessageBox(title, msg string, flags uint32) int32 {
 }
 
 func escapeOSAScript(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `"`, `\"`)
 	return s

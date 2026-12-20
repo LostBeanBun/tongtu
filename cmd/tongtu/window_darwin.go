@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -55,6 +56,8 @@ var (
 // logWindow 只保存跨线程共享的一点点状态：AppKit 对象全部留在 C 侧，
 // 避免 Go 指针与 Objective-C 生命周期互相牵扯。
 type logWindow struct {
+	mu       sync.Mutex
+	lastKey  string
 	busy     atomic.Bool
 	selfTest atomic.Bool
 }
@@ -68,6 +71,10 @@ func logDisplay() logSink { return nil }
 func prepareLogWindow() error {
 	C.tt_ui_init()
 	return nil
+}
+
+func closeUIWindows() {
+	C.tt_ui_close()
 }
 
 func showLogWindow() error {
@@ -90,6 +97,14 @@ func trayLeftClick() error {
 // setWindowStatus 把最新状态推给面板。C 侧会先把字符串拷成 NSString 再返回，
 // 因此这里的 C.CString 在调用后立刻释放是安全的。
 func setWindowStatus(st windowStatus) {
+	key := st.key()
+	lw.mu.Lock()
+	if lw.lastKey == key {
+		lw.mu.Unlock()
+		return
+	}
+	lw.lastKey = key
+	lw.mu.Unlock()
 	detail := statusSummaryLine(st)
 	cState, cDetail := C.CString(st.State), C.CString(detail)
 	defer C.free(unsafe.Pointer(cState))
@@ -161,6 +176,10 @@ func darwinDispatchAction(action int) {
 func darwinSetPaused(pause bool) {
 	act := currentWindowActions()
 	if !lw.busy.CompareAndSwap(false, true) {
+		lw.resetStatusCache()
+		if act.Refresh != nil {
+			act.Refresh()
+		}
 		return
 	}
 	defer lw.busy.Store(false)
@@ -176,14 +195,25 @@ func darwinSetPaused(pause bool) {
 		slog.Warn("界面操作失败", "action", "暂停/恢复", "err", err)
 		messageBox("通途 Tongtu — 操作失败", err.Error(), mbOK|mbIconError)
 	}
+	lw.resetStatusCache()
 	if act.Refresh != nil {
 		act.Refresh()
 	}
 }
 
+func (w *logWindow) resetStatusCache() {
+	w.mu.Lock()
+	w.lastKey = ""
+	w.mu.Unlock()
+}
+
 func darwinToggle(id string, on bool) {
 	act := currentWindowActions()
 	if !lw.busy.CompareAndSwap(false, true) {
+		lw.resetStatusCache()
+		if act.Refresh != nil {
+			act.Refresh()
+		}
 		return
 	}
 	defer lw.busy.Store(false)
@@ -223,6 +253,7 @@ func darwinToggle(id string, on bool) {
 		slog.Warn("界面操作失败", "action", id, "err", err)
 		messageBox("通途 Tongtu — 操作失败", err.Error(), mbOK|mbIconError)
 	}
+	lw.resetStatusCache()
 	if act.Refresh != nil {
 		act.Refresh()
 	}

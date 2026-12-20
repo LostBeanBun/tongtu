@@ -49,15 +49,23 @@ var rootCmd = &cobra.Command{
 
 func init() {
 	cobra.MousetrapHelpText = ""
-	rootCmd.PersistentFlags().StringVar(&flagConfig, "config", "", "配置文件路径（默认 %APPDATA%\\tongtu\\config.yaml）")
+	rootCmd.PersistentFlags().StringVar(&flagConfig, "config", "", "配置文件路径（默认 "+config.DefaultPath()+"）")
 }
 
-func main() { setDPIAware(); enableDarkMenus(); Execute() }
+func main() { ensureConsole(); setDPIAware(); enableDarkMenus(); Execute() }
+
+type silentError struct{ err error }
+
+func (e silentError) Error() string { return e.err.Error() }
+func (e silentError) Unwrap() error { return e.err }
 
 // Execute 运行 CLI 并在失败时报告错误后退出。
 func Execute() {
 	if err := rootCmd.Execute(); err != nil {
-		reportFatal(err)
+		var se silentError
+		if !errors.As(err, &se) {
+			reportFatal(err)
+		}
 		os.Exit(1)
 	}
 }
@@ -135,8 +143,10 @@ func (f logFanout) Write(p []byte) (int, error) {
 }
 
 func openLogFile(path string) (io.Writer, error) {
-	if err := config.EnsureDir(); err != nil {
-		return nil, err
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
+		}
 	}
 	return newRotatingLog(path, logMaxBytes, logKeepFiles)
 }
@@ -231,7 +241,7 @@ func (w *rotatingLog) rotate() {
 func backupName(path string, i int) string { return fmt.Sprintf("%s.%d", path, i) }
 
 // Version 是发行版本号（由 VERSION 与构建参数保持一致）。
-var Version = "1.3.0"
+var Version = "1.4.0"
 
 var (
 	flagCheckUpdate bool
@@ -248,7 +258,7 @@ var versionCmd = &cobra.Command{
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		res, err := update.Default().Check(ctx, Version)
+		res, err := checkUpdateWithFallback(ctx, runningProxyAddr())
 		switch {
 		case errors.Is(err, update.ErrNoRelease):
 			fmt.Println("仓库还没有发布版本")
@@ -282,8 +292,11 @@ var stopCmd = &cobra.Command{
 				for deadline := time.Now().Add(10 * time.Second); control.Running(cfg.Control) && time.Now().Before(deadline); {
 					time.Sleep(200 * time.Millisecond)
 				}
-				fmt.Println("tongtu 已停止，系统代理已还原（若期间系统代理被其他程序接管，则保留对方的设置）")
 				cancel()
+				if control.Running(cfg.Control) {
+					return fmt.Errorf("已发送停止指令，但控制端口 %s 在 10 秒后仍在监听，请检查进程状态后重试", cfg.Control)
+				}
+				fmt.Println("tongtu 已停止，系统代理已还原（若期间系统代理被其他程序接管，则保留对方的设置）")
 				return nil
 			}
 			cancel()
@@ -352,7 +365,7 @@ func printStatus(st *app.Status) {
 	if st.Paused && st.PauseRemainSec > 0 {
 		fmt.Printf("自动恢复: %s后（%s）\n", units.PauseRemain(st.PauseRemainSec), time.Unix(st.PauseUntil, 0).Format("15:04"))
 	}
-	fmt.Printf("代理监听: %s\n健康度:   %s", st.Listen, healthWord(st.Health))
+	fmt.Printf("代理监听: %s（HTTP/HTTPS + SOCKS5）\n健康度:   %s", st.Listen, healthWord(st.Health))
 	if st.Health.Reason != "" {
 		fmt.Printf("（%s）", st.Health.Reason)
 	}
@@ -366,8 +379,12 @@ func printStatus(st *app.Status) {
 	if !st.MITM && st.MITMNote != "" {
 		mitmTag += "（" + st.MITMNote + "）"
 	}
-	fmt.Printf("\n系统代理: %s\n无SNI反代: %s\n服务组:   %v\n流量:     请求 %d | 隧道 %d (活跃 %d) | 上传 %s 下载 %s\n",
-		sysTag, mitmTag, st.Services, st.Proxy.Requests, st.Proxy.Tunnels, st.Proxy.Active, units.Bytes(st.Proxy.BytesOut), units.Bytes(st.Proxy.BytesIn))
+	fragLine := ""
+	if st.Fragment {
+		fragLine = "\nTLS分片:  开"
+	}
+	fmt.Printf("\n系统代理: %s\n无SNI反代: %s%s\n服务组:   %v\n流量:     请求 %d | 隧道 %d (活跃 %d) | 上传 %s 下载 %s\n",
+		sysTag, mitmTag, fragLine, st.Services, st.Proxy.Requests, st.Proxy.Tunnels, st.Proxy.Active, units.Bytes(st.Proxy.BytesOut), units.Bytes(st.Proxy.BytesIn))
 	if len(st.Proxy.Hosts) > 0 {
 		fmt.Println("流量 Top:")
 		for i, h := range st.Proxy.Hosts {
@@ -449,8 +466,9 @@ var testCmd = &cobra.Command{
 			CacheMin: time.Duration(cfg.DNS.CacheMinSec) * time.Second, CacheMax: time.Duration(cfg.DNS.CacheMaxSec) * time.Second,
 			RemoteHosts: cfg.DNS.RemoteHosts, StaticHosts: cfg.DNS.StaticHosts,
 		}, slog.New(slog.NewTextHandler(io.Discard, nil)))
-		listen, mitmOn, patterns := probeTargets(cfg, runningStatus(cfg))
-		proxyUp := control.Running(listen)
+		st := runningStatus(cfg)
+		listen, mitmOn, patterns := probeTargets(cfg, st)
+		proxyUp := st != nil && control.Running(listen)
 		if proxyUp {
 			fmt.Printf("检测到本地代理 %s，额外测试经代理的 HTTPS 访问\n\n", listen)
 		} else {
@@ -518,7 +536,7 @@ func watchConfigFile(ctx context.Context, a *app.App, path string, log *slog.Log
 		case <-tick.C:
 		}
 		st := configStamp(path)
-		if st == last {
+		if st == "" || st == last {
 			continue
 		}
 		time.Sleep(400 * time.Millisecond)
@@ -526,7 +544,10 @@ func watchConfigFile(ctx context.Context, a *app.App, path string, log *slog.Log
 			continue
 		}
 		last = st
-		next, err := config.Load(path)
+		next, err := config.LoadReadOnly(path)
+		if err == nil {
+			err = next.Validate()
+		}
 		if err != nil {
 			if msg := err.Error(); msg != lastErr {
 				lastErr = msg
@@ -543,6 +564,7 @@ func watchConfigFile(ctx context.Context, a *app.App, path string, log *slog.Log
 				"services", next.Services,
 				"自定义域名", len(next.ProxyPatterns()),
 				"反代域名", len(next.MITMPatterns()),
+				"TLS分片", next.Fragment.Enabled,
 				"日志级别", next.Log.Level)
 		}
 	}
@@ -556,13 +578,33 @@ func configStamp(path string) string {
 	return fi.ModTime().Format(time.RFC3339Nano) + "|" + strconv.FormatInt(fi.Size(), 10)
 }
 
-func checkUpdateDialog(log *slog.Logger) {
+func runningProxyAddr() string {
+	cfg, err := config.LoadReadOnly(configPath())
+	if err != nil {
+		return ""
+	}
+	if st := runningStatus(cfg); st != nil && st.Running && st.Listen != "" {
+		return st.Listen
+	}
+	return ""
+}
+
+func checkUpdateWithFallback(ctx context.Context, proxyAddr string) (update.Result, error) {
+	if proxyAddr != "" {
+		if res, err := update.WithProxy(proxyAddr).Check(ctx, Version); err == nil || errors.Is(err, update.ErrNoRelease) {
+			return res, err
+		}
+	}
+	return update.Default().Check(ctx, Version)
+}
+
+func checkUpdateDialog(log *slog.Logger, proxyAddr string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if log != nil {
 		log.Info("正在检查更新…")
 	}
-	res, err := update.Default().Check(ctx, Version)
+	res, err := checkUpdateWithFallback(ctx, proxyAddr)
 	switch {
 	case errors.Is(err, update.ErrNoRelease):
 		messageBox("通途 Tongtu — 检查更新", "仓库还没有发布版本。\n\n当前版本 v"+Version, mbOK|mbIconInformation|mbTopMost)

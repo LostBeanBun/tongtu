@@ -127,7 +127,11 @@ func Disable(saved *Values, heldAddr string) (Outcome, error) {
 			return NotHeld, serr
 		}
 	}
+	removeCorrupt := false
 	if serr != nil {
+		if errors.Is(serr, ErrStateCorrupt) {
+			removeCorrupt = true
+		}
 		st = nil
 	}
 	live, lerr := platformReadValues()
@@ -137,7 +141,7 @@ func Disable(saved *Values, heldAddr string) (Outcome, error) {
 			return NotHeld, fmt.Errorf("还原系统代理失败: %w", err)
 		}
 	}
-	if act.removeState {
+	if act.removeState || removeCorrupt {
 		_ = os.Remove(StatePath())
 	}
 	return act.outcome, nil
@@ -183,7 +187,7 @@ func Retarget(addr string) (bool, error) {
 		return false, nil
 	}
 	if st.Addr == addr {
-		return true, nil
+		return false, nil
 	}
 	next, changed := retargetPlan(st, live, addr)
 	if !changed {

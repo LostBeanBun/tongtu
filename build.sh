@@ -16,6 +16,10 @@ if [ -z "$VERSION" ]; then
   fi
 fi
 
+case "$VERSION" in
+  ''|*[!A-Za-z0-9._+-]*) echo "无效版本号: $VERSION" >&2; exit 2 ;;
+esac
+
 TARGET_OS="${GOOS:-$(go env GOOS)}"
 TARGET_ARCH="${GOARCH:-$(go env GOARCH)}"
 OUTPUT="${OUTPUT:-$ROOT_DIR/dist/tongtu}"
@@ -28,9 +32,6 @@ if [ "$TARGET_OS" = "darwin" ]; then
   case "$APP_DIR" in
     "$ROOT_REAL"/*) ;;
     *) echo "拒绝在项目目录外重建应用包: $APP_DIR" >&2; exit 2 ;;
-  esac
-  case "$VERSION" in
-    ''|*[!A-Za-z0-9._+-]*) echo "无效版本号: $VERSION" >&2; exit 2 ;;
   esac
 fi
 
@@ -52,7 +53,7 @@ fi
 
 mkdir -p "$(dirname "$OUTPUT")"
 echo "编译中（v${VERSION} · ${TARGET_OS}/${TARGET_ARCH} · CGO_ENABLED=${CGO_ENABLED}）..."
-GOOS="$TARGET_OS" GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o "$OUTPUT" ./cmd/tongtu
+(cd "$ROOT_DIR" && GOOS="$TARGET_OS" GOARCH="$TARGET_ARCH" go build -trimpath -ldflags "$LDFLAGS" -o "$OUTPUT" ./cmd/tongtu)
 echo "编译完成: $OUTPUT"
 
 if [ "$TARGET_OS" = "darwin" ]; then
@@ -60,6 +61,13 @@ if [ "$TARGET_OS" = "darwin" ]; then
   mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
   cp "$OUTPUT" "$APP_DIR/Contents/MacOS/tongtu"
   chmod +x "$APP_DIR/Contents/MacOS/tongtu"
+  ICON_PLIST=""
+  if [ -f "$ROOT_DIR/internal/icon/icon.png" ] && command -v sips >/dev/null 2>&1; then
+    if sips -s format icns -z 256 256 "$ROOT_DIR/internal/icon/icon.png" --out "$APP_DIR/Contents/Resources/AppIcon.icns" >/dev/null 2>&1; then
+      ICON_PLIST="  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>"
+    fi
+  fi
   cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -71,6 +79,7 @@ if [ "$TARGET_OS" = "darwin" ]; then
   <string>通途</string>
   <key>CFBundleIdentifier</key>
   <string>com.tongtu.app</string>
+${ICON_PLIST}
   <key>CFBundleVersion</key>
   <string>${VERSION}</string>
   <key>CFBundleShortVersionString</key>

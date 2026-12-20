@@ -3,25 +3,44 @@
 package tray
 
 import (
+	"fmt"
 	"golang.org/x/sys/windows"
 	"os/exec"
-	"syscall"
 	"tongtu/internal/mitm"
 	"unsafe"
 )
 
 var (
-	user32      = windows.NewLazySystemDLL("user32.dll")
-	procMsgBoxW = user32.NewProc("MessageBoxW")
+	user32            = windows.NewLazySystemDLL("user32.dll")
+	shell32           = windows.NewLazySystemDLL("shell32.dll")
+	procMsgBoxW       = user32.NewProc("MessageBoxW")
+	procShellExecuteW = shell32.NewProc("ShellExecuteW")
 )
 
 func openPath(path string) error {
-	cmd := exec.Command("cmd", "/c", "start", "", path)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	if err := cmd.Start(); err != nil {
+	verb, err := windows.UTF16PtrFromString("open")
+	if err != nil {
 		return err
 	}
-	go func() { _ = cmd.Wait() }()
+	target, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	const swShowNormal = 1
+	r, _, callErr := procShellExecuteW.Call(
+		0,
+		uintptr(unsafe.Pointer(verb)),
+		uintptr(unsafe.Pointer(target)),
+		0,
+		0,
+		swShowNormal,
+	)
+	if r <= 32 {
+		if callErr != nil && callErr != windows.ERROR_SUCCESS {
+			return fmt.Errorf("打开 %s 失败: %w", path, callErr)
+		}
+		return fmt.Errorf("打开 %s 失败（ShellExecute 错误码 %d）", path, r)
+	}
 	return nil
 }
 

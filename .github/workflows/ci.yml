@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux amd64
+            os: ubuntu-latest
+            race: "1"
+          - name: macOS arm64
+            os: macos-latest
+            race: "1"
+          - name: Windows x64
+            os: windows-latest
+            race: "0"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 格式与静态检查
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "以下文件未按 gofmt 格式化:"
+            echo "$unformatted"
+            exit 1
+          fi
+          go vet ./...
+
+      - name: 运行测试
+        shell: bash
+        run: |
+          if [ "${{ matrix.race }}" = "1" ]; then
+            go test -race -count=1 -timeout 15m ./...
+          else
+            go test -count=1 -timeout 15m ./...
+          fi

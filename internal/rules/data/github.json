@@ -13,7 +13,9 @@
     "github.dev",
     "*.github.dev",
     "ghcr.io",
-    "*.ghcr.io"
+    "*.ghcr.io",
+    "githubcopilot.com",
+    "*.githubcopilot.com"
   ],
   "hosts": [
     "github.com",

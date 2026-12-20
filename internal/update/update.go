@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -46,6 +47,24 @@ func Default() Checker {
 		Repo:    Repo,
 		Client:  &http.Client{Timeout: 10 * time.Second},
 	}
+}
+
+// WithProxy 返回通过指定本地代理地址访问 GitHub 的检查器；addr 为空时等同 Default。
+func WithProxy(proxyAddr string) Checker {
+	c := Default()
+	proxyAddr = strings.TrimSpace(proxyAddr)
+	if proxyAddr == "" {
+		return c
+	}
+	u, err := url.Parse("http://" + proxyAddr)
+	if err != nil {
+		return c
+	}
+	c.Client = &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: &http.Transport{Proxy: http.ProxyURL(u)},
+	}
+	return c
 }
 
 // Check 查询最新 Release 并与 current 比较。
@@ -102,10 +121,7 @@ func (c Checker) Check(ctx context.Context, current string) (Result, error) {
 		return res, fmt.Errorf("最新版本号无法解析：%w", err)
 	}
 	res.Latest = strings.TrimPrefix(strings.TrimPrefix(latest, "v"), "V")
-	res.URL = strings.TrimSpace(payload.HTMLURL)
-	if !strings.HasPrefix(strings.ToLower(res.URL), "https://") {
-		res.URL = "https://github.com/" + repo + "/releases"
-	}
+	res.URL = sanitizeReleaseURL(payload.HTMLURL, repo)
 	res.Published = payload.PublishedAt
 	cmp, err := Compare(current, latest)
 	if err != nil {
@@ -140,11 +156,64 @@ func Compare(a, b string) (int, error) {
 		return 1, nil
 	case preB == "":
 		return -1, nil
-	case preA < preB:
-		return -1, nil
 	default:
-		return 1, nil
+		return comparePreRelease(preA, preB), nil
 	}
+}
+
+// comparePreRelease 按 SemVer 2.0.0 §11.4 逐段比较预发布标识：
+// 纯数字段按数值比较（rc.2 < rc.10），数字段优先级低于非数字段。
+func comparePreRelease(a, b string) int {
+	pa := strings.Split(a, ".")
+	pb := strings.Split(b, ".")
+	n := len(pa)
+	if len(pb) < n {
+		n = len(pb)
+	}
+	for i := 0; i < n; i++ {
+		if pa[i] == pb[i] {
+			continue
+		}
+		na, errA := strconv.Atoi(pa[i])
+		nb, errB := strconv.Atoi(pb[i])
+		numA := errA == nil && na >= 0
+		numB := errB == nil && nb >= 0
+		switch {
+		case numA && numB:
+			if na < nb {
+				return -1
+			}
+			return 1
+		case numA && !numB:
+			return -1
+		case !numA && numB:
+			return 1
+		case pa[i] < pb[i]:
+			return -1
+		default:
+			return 1
+		}
+	}
+	if len(pa) < len(pb) {
+		return -1
+	}
+	if len(pa) > len(pb) {
+		return 1
+	}
+	return 0
+}
+
+func sanitizeReleaseURL(raw, repo string) string {
+	fallback := "https://github.com/" + repo + "/releases"
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || !strings.EqualFold(u.Host, "github.com") {
+		return fallback
+	}
+	wantPrefix := "/" + strings.ToLower(repo) + "/"
+	if !strings.HasPrefix(strings.ToLower(u.Path), wantPrefix) {
+		return fallback
+	}
+	return u.String()
 }
 
 func parseVersion(s string) ([3]int, string, error) {
@@ -158,6 +227,9 @@ func parseVersion(s string) ([3]int, string, error) {
 	pre := ""
 	if i := strings.IndexByte(s, '-'); i >= 0 {
 		pre = s[i+1:]
+		if pre == "" {
+			return nums, "", fmt.Errorf("版本号格式不对: %q（预发布标识不能为空）", orig)
+		}
 		s = s[:i]
 	}
 	parts := strings.Split(s, ".")

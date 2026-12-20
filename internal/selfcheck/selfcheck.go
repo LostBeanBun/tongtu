@@ -156,9 +156,11 @@ func (p *Prober) Run(ctx context.Context, hosts []string) []Row {
 	defer directClient.CloseIdleConnections()
 	var proxyClient *http.Client
 	if p.ProxyUp {
-		if u, err := url.Parse("http://" + p.Listen); err == nil {
-			proxyClient = httpsClient(http.ProxyURL(u))
-			defer proxyClient.CloseIdleConnections()
+		if addr := normalizeProxyAddr(p.Listen); addr != "" {
+			if u, err := url.Parse("http://" + addr); err == nil {
+				proxyClient = httpsClient(http.ProxyURL(u))
+				defer proxyClient.CloseIdleConnections()
+			}
 		}
 	}
 	return runProbes(ctx, hosts, workers, func(c context.Context, host string) Row {
@@ -221,6 +223,11 @@ func (p *Prober) probeWithClients(ctx context.Context, host string, directClient
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	r := Row{Host: host, MITM: mitmMark(p.MITMOn, p.MITMPatterns, host)}
+	if p.Res == nil {
+		r.Direct, r.Proxy = "未测（解析器未初始化）", "未测（解析器未初始化）"
+		r.Verdict = VerdictFail
+		return r
+	}
 	t0 := time.Now()
 	ips := p.Res.LookupAll(ctx, host)
 	r.DNSMs = time.Since(t0).Milliseconds()
@@ -234,34 +241,54 @@ func (p *Prober) probeWithClients(ctx context.Context, host string, directClient
 	if len(ips) > 1 {
 		r.IP = fmt.Sprintf("%s +%d", ips[0], len(ips)-1)
 	}
-	t1 := time.Now()
-	if conn, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(ips[0].String(), "443")); err == nil {
-		r.TCPOK = true
-		r.TCP = fmt.Sprintf("%dms", time.Since(t1).Milliseconds())
-		_ = conn.Close()
-	} else {
+	// TCP 探活、直连与经代理并行执行，避免被阻断域名的直连超时把经代理探测预算耗尽。
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		limit := len(ips)
+		if limit > 3 {
+			limit = 3
+		}
+		for _, ip := range ips[:limit] {
+			t1 := time.Now()
+			if conn, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), "443")); err == nil {
+				r.TCPOK = true
+				r.TCP = fmt.Sprintf("%dms", time.Since(t1).Milliseconds())
+				_ = conn.Close()
+				return
+			}
+		}
 		r.TCP = "不可达"
-	}
-	if s, err := doHTTPS(ctx, directClient, host); err != nil {
-		r.Direct = "失败: " + shortErr(err)
-	} else {
-		r.DirectOK, r.Direct = true, s
-	}
+	}()
+	go func() {
+		defer wg.Done()
+		if s, err := doHTTPS(ctx, directClient, host); err != nil {
+			r.Direct = "失败: " + shortErr(err)
+		} else {
+			r.DirectOK, r.Direct = true, s
+		}
+	}()
 	if p.ProxyUp {
 		r.ProxyTested = true
-		var s string
-		var err error
-		if proxyClient != nil {
-			s, err = doHTTPS(ctx, proxyClient, host)
-		} else {
-			s, err = httpsViaProxy(ctx, p.Listen, host)
-		}
-		if err != nil {
-			r.Proxy = "失败: " + shortErr(err)
-		} else {
-			r.ProxyOK, r.Proxy = true, s
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var s string
+			var err error
+			if proxyClient != nil {
+				s, err = doHTTPS(ctx, proxyClient, host)
+			} else {
+				s, err = httpsViaProxy(ctx, p.Listen, host)
+			}
+			if err != nil {
+				r.Proxy = "失败: " + shortErr(err)
+			} else {
+				r.ProxyOK, r.Proxy = true, s
+			}
+		}()
 	}
+	wg.Wait()
 	switch {
 	case r.ProxyOK:
 		r.Verdict = VerdictOK
@@ -286,13 +313,37 @@ func mitmMark(mitmOn bool, patterns []string, host string) string {
 }
 
 func httpsViaProxy(ctx context.Context, proxyAddr, host string) (string, error) {
-	u, err := url.Parse("http://" + proxyAddr)
+	addr := normalizeProxyAddr(proxyAddr)
+	if addr == "" {
+		return "", fmt.Errorf("无效代理地址 %q", proxyAddr)
+	}
+	u, err := url.Parse("http://" + addr)
 	if err != nil {
 		return "", err
 	}
 	c := httpsClient(http.ProxyURL(u))
 	defer c.CloseIdleConnections()
 	return doHTTPS(ctx, c, host)
+}
+
+// normalizeProxyAddr 把 ":19180" / "0.0.0.0:19180" / "[::]:19180" 等通配监听地址转成可拨号的回环地址。
+func normalizeProxyAddr(listen string) string {
+	listen = strings.TrimSpace(listen)
+	if listen == "" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil || port == "" {
+		return listen
+	}
+	switch host {
+	case "", "0.0.0.0":
+		return net.JoinHostPort("127.0.0.1", port)
+	case "::":
+		return net.JoinHostPort("::1", port)
+	default:
+		return net.JoinHostPort(host, port)
+	}
 }
 
 func httpsClient(proxy func(*http.Request) (*url.URL, error)) *http.Client {

@@ -37,7 +37,7 @@ func notifyError(title, msg string) {
 		_ = exec.Command("osascript", "-e", script).Run()
 	case "linux":
 		if _, err := exec.LookPath("zenity"); err == nil {
-			_ = exec.Command("zenity", "--warning", "--title", title, "--text", msg).Run()
+			_ = exec.Command("zenity", "--warning", "--no-markup", "--title", title, "--text", msg).Run()
 			return
 		}
 		if _, err := exec.LookPath("kdialog"); err == nil {
@@ -66,7 +66,7 @@ func EnsureCert(dir string) (bool, error) {
 			return err == nil && strings.Contains(string(out), "安装")
 		case "linux":
 			if _, err := exec.LookPath("zenity"); err == nil {
-				return exec.Command("zenity", "--question",
+				return exec.Command("zenity", "--question", "--no-markup",
 					"--title", "通途 Tongtu — 安装根证书",
 					"--text", msg,
 					"--ok-label", "安装",
@@ -83,6 +83,8 @@ func EnsureCert(dir string) (bool, error) {
 }
 
 func escapeAppleScript(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `"`, `\"`)
 	return s

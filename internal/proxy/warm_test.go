@@ -28,6 +28,7 @@ func TestWarmPrefillsGoodIP(t *testing.T) {
 	}
 	p := NewWithLookup(mustRules(t), failLookup(t, "预热不应走白名单解析"), discardLog())
 	p.allowLoopback = true
+	p.skipUpstreamVerify = true
 	p.warmPort = u.Port() // 测试用随机端口；生产恒为 443
 	var lookups int32
 	p.SetLookupAll(func(context.Context, string) []net.IP {

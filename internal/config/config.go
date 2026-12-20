@@ -37,6 +37,14 @@ type MITMConfig struct {
 	Domains  []string `yaml:"domains"`   // 需要反代的域名（支持 "*.example.com" 通配）
 }
 
+// FragmentConfig 控制「TLS ClientHello 分片」（无需安装根证书即可绕过部分 SNI 阻断）。
+type FragmentConfig struct {
+	Enabled    bool     `yaml:"enabled"`     // 是否启用 TLS ClientHello 分片
+	Size       int      `yaml:"size"`        // 单片最大字节数（默认 16，范围 1-512）
+	IntervalMs int      `yaml:"interval_ms"` // 分片间微间隔（毫秒，默认 2，0 表示连续发送）
+	Domains    []string `yaml:"domains"`     // 启用分片的域名（支持 "*.example.com"；为空时作用于全部白名单域名）
+}
+
 // LogConfig 控制日志输出。
 type LogConfig struct {
 	Level string `yaml:"level"` // debug / info / warn / error
@@ -51,16 +59,17 @@ type CustomConfig struct {
 
 // Config 是 tongtu 的完整配置。
 type Config struct {
-	Version      int          `yaml:"version"`      // 配置文件版本
-	Listen       string       `yaml:"listen"`       // 本地代理监听地址
-	Control      string       `yaml:"control"`      // 控制 API 监听地址（仅回环）
-	SystemProxy  bool         `yaml:"system_proxy"` // 启动时接管系统代理
-	Services     []string     `yaml:"services"`     // 启用的服务组 id
-	DNS          DNSConfig    `yaml:"dns"`
-	MITM         MITMConfig   `yaml:"mitm"`
-	Custom       CustomConfig `yaml:"custom"`
-	Log          LogConfig    `yaml:"log"`
-	UpgradedFrom int          `yaml:"-"`
+	Version      int            `yaml:"version"`      // 配置文件版本
+	Listen       string         `yaml:"listen"`       // 本地代理监听地址
+	Control      string         `yaml:"control"`      // 控制 API 监听地址（仅回环）
+	SystemProxy  bool           `yaml:"system_proxy"` // 启动时接管系统代理
+	Services     []string       `yaml:"services"`     // 启用的服务组 id
+	DNS          DNSConfig      `yaml:"dns"`
+	MITM         MITMConfig     `yaml:"mitm"`
+	Fragment     FragmentConfig `yaml:"fragment"`
+	Custom       CustomConfig   `yaml:"custom"`
+	Log          LogConfig      `yaml:"log"`
+	UpgradedFrom int            `yaml:"-"`
 }
 
 // Default 返回内置默认配置。
@@ -105,6 +114,19 @@ func Default() *Config {
 				"github.com",
 			},
 		},
+		Fragment: FragmentConfig{
+			Enabled:    false,
+			Size:       16,
+			IntervalMs: 2,
+			Domains: []string{
+				"*.steamcommunity.com",
+				"store.steampowered.com",
+				"avatars.steamstatic.com",
+				"raw.githubusercontent.com",
+				"gist.github.com",
+				"github.com",
+			},
+		},
 		Log: LogConfig{Level: "info", File: "tongtu.log"},
 	}
 }
@@ -130,6 +152,36 @@ func EnsureDir() error {
 	return os.MkdirAll(Dir(), 0o755)
 }
 
+// LoadReadOnly 只读加载配置文件：不自动创建缺失文件、不改写磁盘、不静默修补零值，
+// 专供「tongtu config check」与热重载检测使用。
+func LoadReadOnly(path string) (*Config, error) {
+	if path == "" {
+		path = DefaultPath()
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	fileCfg := &Config{}
+	if err := yaml.Unmarshal(data, fileCfg); err != nil {
+		return nil, fmt.Errorf("解析配置 %s 失败: %w", path, err)
+	}
+	if fileCfg.Version > CurrentVersion {
+		return nil, fmt.Errorf("配置 %s 的版本 %d 高于当前程序支持的 %d，请升级通途后再运行",
+			path, fileCfg.Version, CurrentVersion)
+	}
+	cfg := Default()
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("解析配置 %s 失败: %w", path, err)
+	}
+	if fileCfg.Version < CurrentVersion {
+		migrate(cfg, fileCfg.Version)
+		cfg.Version = CurrentVersion
+		cfg.UpgradedFrom = fileCfg.Version
+	}
+	return cfg, nil
+}
+
 // Load 加载配置。path 为空时使用默认路径；文件不存在时写入并返回默认配置。
 func Load(path string) (*Config, error) {
 	if path == "" {
@@ -148,10 +200,10 @@ func Load(path string) (*Config, error) {
 	if err := yaml.Unmarshal(data, fileCfg); err != nil {
 		return nil, fmt.Errorf("解析配置 %s 失败: %w", path, err)
 	}
+	upgraded := false
+	var from int
 	if fileCfg.Version < CurrentVersion {
-		from := fileCfg.Version
-		bak := fmt.Sprintf("%s.v%d.bak", path, from)
-		_ = os.WriteFile(bak, data, 0o644)
+		from = fileCfg.Version
 		cfg = Default()
 		if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, fmt.Errorf("解析配置 %s 失败: %w", path, err)
@@ -159,7 +211,7 @@ func Load(path string) (*Config, error) {
 		migrate(cfg, from)
 		cfg.Version = CurrentVersion
 		cfg.UpgradedFrom = from
-		_ = Save(path, cfg)
+		upgraded = true
 	} else if fileCfg.Version > CurrentVersion {
 		return nil, fmt.Errorf("配置 %s 的版本 %d 高于当前程序支持的 %d，请升级通途后再运行",
 			path, fileCfg.Version, CurrentVersion)
@@ -170,6 +222,11 @@ func Load(path string) (*Config, error) {
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("配置 %s 无效: %w", path, err)
+	}
+	if upgraded {
+		bak := fmt.Sprintf("%s.v%d.bak", path, from)
+		_ = os.WriteFile(bak, data, 0o644)
+		_ = Save(path, cfg)
 	}
 	return cfg, nil
 }
@@ -218,6 +275,9 @@ func (c *Config) Validate() error {
 	if c.Control == "" {
 		return fmt.Errorf("control 不能为空")
 	}
+	if p := addrProblem("control", c.Control, true); p != "" {
+		return fmt.Errorf("%s", p)
+	}
 	if len(c.Services) == 0 {
 		return fmt.Errorf("services 不能为空")
 	}
@@ -253,14 +313,34 @@ func (c *Config) Validate() error {
 	} else {
 		have := make(map[string]bool, len(c.MITM.Domains))
 		for _, d := range c.MITM.Domains {
-			have[d] = true
+			have[strings.ToLower(strings.TrimSpace(d))] = true
 		}
 		for _, d := range Default().MITM.Domains {
-			if !have[d] {
+			if !have[strings.ToLower(d)] {
 				c.MITM.Domains = append(c.MITM.Domains, d)
 			}
 		}
 	}
+	mitmCfgDomains, err := normalizePatterns("mitm.domains", c.MITM.Domains)
+	if err != nil {
+		return err
+	}
+	c.MITM.Domains = mitmCfgDomains
+	if c.Fragment.Size <= 0 {
+		c.Fragment.Size = Default().Fragment.Size
+	} else if c.Fragment.Size > 512 {
+		c.Fragment.Size = 512
+	}
+	if c.Fragment.IntervalMs < 0 {
+		c.Fragment.IntervalMs = 0
+	} else if c.Fragment.IntervalMs > 500 {
+		c.Fragment.IntervalMs = 500
+	}
+	fragDomains, err := normalizePatterns("fragment.domains", c.Fragment.Domains)
+	if err != nil {
+		return err
+	}
+	c.Fragment.Domains = fragDomains
 	domains, err := normalizePatterns("custom.domains", c.Custom.Domains)
 	if err != nil {
 		return err
@@ -349,6 +429,21 @@ func (c *Config) Check(knownServices []string) []string {
 	}
 
 	if _, err := normalizePatterns("mitm.domains", c.MITM.Domains); err != nil {
+		add("%v", err)
+	}
+	if c.Fragment.Size < 0 || c.Fragment.Size > 512 {
+		add("fragment.size 应在 1-512 之间（当前 %d）", c.Fragment.Size)
+	}
+	if c.Fragment.IntervalMs < 0 || c.Fragment.IntervalMs > 500 {
+		add("fragment.interval_ms 应在 0-500 之间（当前 %d）", c.Fragment.IntervalMs)
+	}
+	if _, err := normalizePatterns("fragment.domains", c.Fragment.Domains); err != nil {
+		add("%v", err)
+	}
+	if _, err := normalizePatterns("custom.domains", c.Custom.Domains); err != nil {
+		add("%v", err)
+	}
+	if _, err := normalizePatterns("custom.mitm_domains", c.Custom.MITMDomains); err != nil {
 		add("%v", err)
 	}
 	return problems
@@ -453,21 +548,33 @@ func normalizePatterns(section string, in []string) ([]string, error) {
 		if p == "" {
 			continue
 		}
-		switch {
-		case strings.Contains(p, "://"):
-			return nil, fmt.Errorf("%s 里的 %q 带了协议头：只写主机名，例如 my.site.com", section, raw)
-		case strings.ContainsAny(p, `/\ :?`):
-			return nil, fmt.Errorf("%s 里的 %q 不是主机名：不要带端口、路径或空格", section, raw)
-		case strings.Contains(p, "*") && !strings.HasPrefix(p, "*."):
-			return nil, fmt.Errorf("%s 里的 %q 通配写法不对：只支持 *.example.com 这种前缀通配", section, raw)
-		case strings.HasPrefix(p, "*.") && len(p) <= 2:
-			return nil, fmt.Errorf("%s 里的 %q 少了域名", section, raw)
+		prefix := ""
+		body := p
+		if rest, neg := strings.CutPrefix(p, "!"); neg {
+			prefix = "!"
+			body = strings.TrimSpace(rest)
+			if body == "" || strings.HasPrefix(body, "!") {
+				return nil, fmt.Errorf("%s 里的 %q 排除规则格式不对：应形如 !sub.example.com", section, raw)
+			}
 		}
-		if seen[p] {
+		switch {
+		case strings.Contains(body, "://"):
+			return nil, fmt.Errorf("%s 里的 %q 带了协议头：只写主机名，例如 my.site.com", section, raw)
+		case strings.ContainsAny(body, `/\ :?`):
+			return nil, fmt.Errorf("%s 里的 %q 不是主机名：不要带端口、路径或空格", section, raw)
+		case strings.Contains(body, "*") && !strings.HasPrefix(body, "*."):
+			return nil, fmt.Errorf("%s 里的 %q 通配写法不对：只支持 *.example.com 这种前缀通配", section, raw)
+		case strings.HasPrefix(body, "*.") && len(body) <= 2:
+			return nil, fmt.Errorf("%s 里的 %q 少了域名", section, raw)
+		case strings.HasPrefix(body, "*.") && strings.Contains(body[2:], "*"):
+			return nil, fmt.Errorf("%s 里的 %q 通配写法不对：不能包含多个通配符", section, raw)
+		}
+		norm := prefix + body
+		if seen[norm] {
 			continue
 		}
-		seen[p] = true
-		out = append(out, p)
+		seen[norm] = true
+		out = append(out, norm)
 	}
 	return out, nil
 }

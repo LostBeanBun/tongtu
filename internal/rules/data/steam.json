@@ -15,7 +15,11 @@
     "steam-content.com",
     "*.steam-content.com",
     "steamserver.net",
-    "*.steamserver.net"
+    "*.steamserver.net",
+    "steamcdn-a.akamaihd.net",
+    "steamuserimages-a.akamaihd.net",
+    "steamstore-a.akamaihd.net",
+    "steambroadcast.akamaized.net"
   ],
   "hosts": [
     "steamcommunity.com",

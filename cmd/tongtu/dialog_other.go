@@ -10,12 +10,16 @@ func messageBox(title, msg string, flags uint32) int32 {
 	yesNo := (flags & mbYesNo) == mbYesNo
 	if _, err := exec.LookPath("zenity"); err == nil {
 		if yesNo {
-			if exec.Command("zenity", "--question", "--title", title, "--text", msg).Run() == nil {
+			if exec.Command("zenity", "--question", "--no-markup", "--title", title, "--text", msg).Run() == nil {
 				return messageBoxYes
 			}
 			return 0
 		}
-		_ = exec.Command("zenity", "--info", "--title", title, "--text", msg).Run()
+		kind := "--info"
+		if flags&mbIconError != 0 {
+			kind = "--error"
+		}
+		_ = exec.Command("zenity", kind, "--no-markup", "--title", title, "--text", msg).Run()
 		return 1
 	}
 	if _, err := exec.LookPath("kdialog"); err == nil {

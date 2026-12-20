@@ -211,9 +211,23 @@ func platformRestore(target *Values) error {
 		if err != nil {
 			return err
 		}
+		var errs []error
+		succeeded := 0
 		for _, svc := range services {
-			_, _ = runNetworksetup("-setwebproxystate", svc, "off")
-			_, _ = runNetworksetup("-setsecurewebproxystate", svc, "off")
+			wOut, wErr := runNetworksetup("-setwebproxystate", svc, "off")
+			sOut, sErr := runNetworksetup("-setsecurewebproxystate", svc, "off")
+			if wErr != nil {
+				errs = append(errs, fmt.Errorf("%s 关闭 HTTP 代理失败: %w: %s", svc, wErr, strings.TrimSpace(string(wOut))))
+			}
+			if sErr != nil {
+				errs = append(errs, fmt.Errorf("%s 关闭 HTTPS 代理失败: %w: %s", svc, sErr, strings.TrimSpace(string(sOut))))
+			}
+			if wErr == nil && sErr == nil {
+				succeeded++
+			}
+		}
+		if succeeded == 0 && len(errs) > 0 {
+			return errors.Join(errs...)
 		}
 		return nil
 	}

@@ -36,10 +36,11 @@ var configCheckCmd = &cobra.Command{
 	Args: cobra.NoArgs,
 	RunE: func(*cobra.Command, []string) error {
 		path := configPath()
-		cfg, err := config.Load(path)
+		cfg, err := config.LoadReadOnly(path)
 		if err != nil {
 			if flagConfigCheckJSON {
 				writeConfigCheckJSON(path, []string{err.Error()}, "")
+				return silentError{err: err}
 			}
 			return err
 		}
@@ -62,7 +63,11 @@ var configCheckCmd = &cobra.Command{
 			}
 		}
 		if len(problems) > 0 {
-			return fmt.Errorf("配置检查未通过：%d 个问题", len(problems))
+			err := fmt.Errorf("配置检查未通过：%d 个问题", len(problems))
+			if flagConfigCheckJSON {
+				return silentError{err: err}
+			}
+			return err
 		}
 		return nil
 	},
@@ -73,11 +78,15 @@ func printConfigSummary(path string, cfg *config.Config) {
 	if cfg.MITM.Enabled {
 		mitm = "开启"
 	}
+	frag := "关闭"
+	if cfg.Fragment.Enabled {
+		frag = fmt.Sprintf("开启（单片 %dB / 间隔 %dms）", cfg.Fragment.Size, cfg.Fragment.IntervalMs)
+	}
 	fmt.Printf("配置:     %s\n", path)
 	fmt.Printf("版本:     %d（程序支持 %d）\n", cfg.Version, config.CurrentVersion)
-	fmt.Printf("监听:     %s · 控制: %s\n", cfg.Listen, cfg.Control)
+	fmt.Printf("监听:     %s（HTTP/HTTPS + SOCKS5） · 控制: %s\n", cfg.Listen, cfg.Control)
 	fmt.Printf("服务组:   %s\n", strings.Join(cfg.Services, ", "))
-	fmt.Printf("DoH 端点: %d 个 · 反代: %s（%d 个域名）\n", len(cfg.DNS.Endpoints), mitm, len(cfg.MITMPatterns()))
+	fmt.Printf("DoH 端点: %d 个 · 反代: %s（%d 个域名） · TLS分片: %s\n", len(cfg.DNS.Endpoints), mitm, len(cfg.MITMPatterns()), frag)
 }
 
 func writeConfigCheckJSON(path string, problems []string, warning string) {
