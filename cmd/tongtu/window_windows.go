@@ -37,6 +37,9 @@ const (
 	wmSetFont, wmCommand, wmVScroll, wmCtlColorEdit      = 0x0030, 0x0111, 0x0115, 0x0133
 	wmCtlColorStatic, wmPowerBroadcast, wmDpiChanged     = 0x0138, 0x0218, 0x02E0
 	wmThemeChanged, wmContextMenu, wmCopy, wmGetMinMax   = 0x031A, 0x007B, 0x0301, 0x0024
+	wmDrawItem                                           = 0x002B
+	bsOwnerDraw                                          = 0x0000000B
+	odsSelected, odsDisabled                             = 0x0001, 0x0004
 	wmAppQuit, wmAppLog                                  = 0x8001, 0x8002
 	emSetSel, emReplaceSel, emSetLimitText, emGetTextLen = 0x00B1, 0x00C2, 0x00C5, 0x000E
 	wsOverlappedWindow, wsChild, wsVisible               = 0x00CF0000, 0x40000000, 0x10000000
@@ -93,8 +96,12 @@ type logWindow struct {
 	btns                   [6]windows.Handle
 	bgBrush, cardBrush     uintptr
 	textColor, bgColor, cB uint32
+	dark                   bool
 	font                   uintptr
 	dpi                    uint32
+	cardRc                 rectT
+	btnLabels              [6]string
+	btnActive              [6]bool
 	pendingMode            string
 	selfTesting, pauseBusy bool
 	err                    error
@@ -105,7 +112,7 @@ var lw = &logWindow{ready: make(chan struct{})}
 func logDisplay() logSink                { return lw }
 func showLogWindow() error               { return lw.show() }
 func trayLeftClick() error               { return toggleFlyout() }
-func prepareLogWindow() error            { return lw.ensure() }
+func prepareLogWindow() error            { _ = prepareFlyout(); return lw.ensure() }
 func toggleLogWindow() error             { return lw.toggle() }
 func setWindowStatus(st windowStatus)    { lw.setStatus(st); setFlyoutStatus(st) }
 func scaleDPI(v int32, dpi uint32) int32 { return v * int32(dpi) / 96 }
@@ -321,18 +328,25 @@ func (w *logWindow) applyStatus(st windowStatus, force bool) {
 		return "○ " + s
 	}
 	labels := [6]string{mark(st.onOf(uiIDSys), "系统代理"), mark(st.onOf(uiIDMITM), "无SNI反代"), "自检", "暂停", "配置", "清空"}
+	active := [6]bool{st.onOf(uiIDSys), st.onOf(uiIDMITM), false, st.Paused, false, false}
 	if testing {
 		labels[2] = "自检中…"
 	}
 	if st.Paused {
 		labels[3] = "恢复"
 	}
+	w.mu.Lock()
+	w.btnLabels = labels
+	w.btnActive = active
+	w.mu.Unlock()
 	setTxt := u32("SetWindowTextW")
+	inv := u32("InvalidateRect")
 	for i, b := range btns {
 		if b != 0 {
 			if p := utf16Ptr(labels[i]); p != nil {
 				setTxt.Call(uintptr(b), uintptr(unsafe.Pointer(p)))
 			}
+			inv.Call(uintptr(b), 0, 0)
 		}
 	}
 }
@@ -346,16 +360,26 @@ func setBtnEnabled(btn windows.Handle, on bool) {
 		v = 1
 	}
 	u32("EnableWindow").Call(uintptr(btn), v)
+	u32("InvalidateRect").Call(uintptr(btn), 0, 0)
 }
 
 func setBtnState(btn windows.Handle, on bool, text string) {
 	if btn == 0 {
 		return
 	}
+	lw.mu.Lock()
+	for i, h := range lw.btns {
+		if h == btn {
+			lw.btnLabels[i] = text
+			break
+		}
+	}
+	lw.mu.Unlock()
 	setBtnEnabled(btn, on)
 	if p := utf16Ptr(text); p != nil {
 		u32("SetWindowTextW").Call(uintptr(btn), uintptr(unsafe.Pointer(p)))
 	}
+	u32("InvalidateRect").Call(uintptr(btn), 0, 0)
 }
 
 func (w *logWindow) ensure() error {
@@ -464,7 +488,7 @@ func (w *logWindow) create() error {
 	lbl, _, _ := createWin.Call(0, uintptr(unsafe.Pointer(staticClass)), 0, wsChild|wsVisible|0x0200|0x4000, 0, 0, 100, 20, hwnd, 0, hInst, 0)
 	var btns [6]windows.Handle
 	for i := range btns {
-		b, _, _ := createWin.Call(0, uintptr(unsafe.Pointer(buttonClass)), 0, wsChild|wsVisible|wsTabStop, 0, 0, 80, 24, hwnd, uintptr(idBtnSys+i), hInst, 0)
+		b, _, _ := createWin.Call(0, uintptr(unsafe.Pointer(buttonClass)), 0, wsChild|wsVisible|wsTabStop|bsOwnerDraw, 0, 0, 80, 28, hwnd, uintptr(idBtnSys+i), hInst, 0)
 		btns[i] = windows.Handle(b)
 	}
 	edit, _, callErr := createWin.Call(0, uintptr(unsafe.Pointer(editClass)), 0, wsChild|wsVisible|wsVScroll|esMultiline|esAutoVScroll|esReadOnly, 0, 0, 100, 100, hwnd, 0, hInst, 0)
@@ -481,12 +505,10 @@ func (w *logWindow) create() error {
 }
 
 func (w *logWindow) applyTheme(dark bool) {
+	pal := currentFlyoutPalette(dark, stateOK)
 	w.mu.Lock()
-	if dark {
-		w.bgColor, w.cB, w.textColor = 0x001E1916, 0x0029231F, 0x00F5F2F0
-	} else {
-		w.bgColor, w.cB, w.textColor = 0x00F6F3F1, 0x00FFFFFF, 0x00241F1B
-	}
+	w.dark = dark
+	w.bgColor, w.cB, w.textColor = pal.bg, pal.card, pal.text
 	solidBrush, delObj := g32("CreateSolidBrush"), g32("DeleteObject")
 	if w.bgBrush != 0 {
 		delObj.Call(w.bgBrush)
@@ -508,6 +530,10 @@ func (w *logWindow) applyTheme(dark bool) {
 				break
 			}
 		}
+		round := int32(2) // DWMWCP_ROUND（Windows 11 原生圆角窗口）
+		procDwmSetWindowAttr.Call(uintptr(hwnd), 33, uintptr(unsafe.Pointer(&round)), unsafe.Sizeof(round))
+		border := pal.border
+		procDwmSetWindowAttr.Call(uintptr(hwnd), 34, uintptr(unsafe.Pointer(&border)), unsafe.Sizeof(border))
 	}
 	if procUxthemeSetWindowTheme.Find() == nil {
 		name := "Explorer"
@@ -555,11 +581,11 @@ func (w *logWindow) layout() {
 	var cr rectT
 	u32("GetClientRect").Call(uintptr(hwnd), uintptr(unsafe.Pointer(&cr)))
 	move := u32("MoveWindow")
-	pad, gap, btnH, row1Y := scaleDPI(10, dpi), scaleDPI(6, dpi), scaleDPI(26, dpi), scaleDPI(34, dpi)
+	pad, gap, btnH, row1Y := scaleDPI(12, dpi), scaleDPI(8, dpi), scaleDPI(30, dpi), scaleDPI(36, dpi)
 	if lbl != 0 {
 		move.Call(uintptr(lbl), uintptr(pad), uintptr(pad), uintptr(cr.Right-2*pad), uintptr(scaleDPI(20, dpi)), 1)
 	}
-	bw := max(scaleDPI(60, dpi), (cr.Right-2*pad-5*gap)/6)
+	bw := max(scaleDPI(64, dpi), (cr.Right-2*pad-5*gap)/6)
 	for i, b := range btns {
 		if b == 0 {
 			continue
@@ -572,9 +598,127 @@ func (w *logWindow) layout() {
 		move.Call(uintptr(b), uintptr(x), uintptr(row1Y), uintptr(w), uintptr(btnH), 1)
 	}
 	top := row1Y + btnH + pad
-	if ew, eh := cr.Right-2*pad, cr.Bottom-top-pad; ew > 10 && eh > 10 {
-		move.Call(uintptr(edit), uintptr(pad), uintptr(top), uintptr(ew), uintptr(eh), 1)
+	cardRc := rectT{pad, top, cr.Right - pad, cr.Bottom - pad}
+	w.mu.Lock()
+	w.cardRc = cardRc
+	w.mu.Unlock()
+	inset := scaleDPI(6, dpi)
+	if ew, eh := (cardRc.Right-cardRc.Left)-2*inset, (cardRc.Bottom-cardRc.Top)-2*inset; ew > 10 && eh > 10 {
+		move.Call(uintptr(edit), uintptr(cardRc.Left+inset), uintptr(cardRc.Top+inset), uintptr(ew), uintptr(eh), 1)
 	}
+	u32("InvalidateRect").Call(uintptr(hwnd), 0, 0)
+}
+
+type drawItemStructT struct {
+	CtlType    uint32
+	CtlID      uint32
+	ItemID     uint32
+	ItemAction uint32
+	ItemState  uint32
+	HwndItem   windows.Handle
+	HDC        uintptr
+	RcItem     rectT
+	ItemData   uintptr
+}
+
+func (w *logWindow) paintBg(hwnd windows.Handle) {
+	var ps paintStructT
+	hdc, _, _ := u32("BeginPaint").Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
+	if hdc == 0 {
+		return
+	}
+	defer u32("EndPaint").Call(uintptr(hwnd), uintptr(unsafe.Pointer(&ps)))
+	var cr rectT
+	u32("GetClientRect").Call(uintptr(hwnd), uintptr(unsafe.Pointer(&cr)))
+	cw, ch := cr.Right-cr.Left, cr.Bottom-cr.Top
+	if cw <= 0 || ch <= 0 {
+		return
+	}
+	w.mu.Lock()
+	dark, dpi, cardRc, bgBrush := w.dark, w.dpi, w.cardRc, w.bgBrush
+	w.mu.Unlock()
+	if dpi == 0 {
+		dpi = 96
+	}
+	pal := currentFlyoutPalette(dark, stateOK)
+	if bgBrush != 0 {
+		u32("FillRect").Call(hdc, uintptr(unsafe.Pointer(&cr)), bgBrush)
+	}
+	if cardRc.Right > cardRc.Left && cardRc.Bottom > cardRc.Top {
+		bw := cardRc.Right - cardRc.Left
+		bh := cardRc.Bottom - cardRc.Top
+		if ss := newSSCanvas(bw, bh, dpi, pal.bg); ss != nil {
+			ss.fillRoundRectBorder(rectT{0, 0, bw, bh}, scaleDPI(8, dpi), max(1, scaleDPI(1, dpi)), pal.card, pal.cardBorder)
+			ss.flushToDC(hdc, cardRc.Left, cardRc.Top, bw, bh)
+			ss.close()
+		}
+	}
+}
+
+func (w *logWindow) drawButton(dis *drawItemStructT) {
+	if dis == nil || dis.HDC == 0 {
+		return
+	}
+	idx := int(dis.CtlID) - idBtnSys
+	if idx < 0 || idx >= len(w.btns) {
+		return
+	}
+	rc := dis.RcItem
+	bw, bh := rc.Right-rc.Left, rc.Bottom-rc.Top
+	if bw <= 0 || bh <= 0 {
+		return
+	}
+	w.mu.Lock()
+	dark, dpi, font := w.dark, w.dpi, w.font
+	label, active := w.btnLabels[idx], w.btnActive[idx]
+	w.mu.Unlock()
+	if dpi == 0 {
+		dpi = 96
+	}
+	pal := currentFlyoutPalette(dark, stateOK)
+	pressed := dis.ItemState&odsSelected != 0
+	disabled := dis.ItemState&odsDisabled != 0
+
+	fill := pal.card
+	border := pal.cardBorder
+	txtColor := pal.text
+	switch {
+	case disabled:
+		fill = pal.bg
+		border = pal.sep
+		txtColor = pal.muted
+	case active:
+		fill = pal.accent
+		border = pal.accent
+		txtColor = pal.accentText
+		if pressed {
+			fill = pal.accentHover
+			border = pal.accentHover
+		}
+	case pressed:
+		fill = pal.press
+		border = pal.border
+	}
+
+	memDC, _, _ := g32("CreateCompatibleDC").Call(dis.HDC)
+	bmp, _, _ := g32("CreateCompatibleBitmap").Call(dis.HDC, uintptr(bw), uintptr(bh))
+	oldBmp, _, _ := g32("SelectObject").Call(memDC, bmp)
+	defer func() {
+		g32("SelectObject").Call(memDC, oldBmp)
+		g32("DeleteObject").Call(bmp)
+		g32("DeleteDC").Call(memDC)
+	}()
+
+	if ss := newSSCanvas(bw, bh, dpi, pal.bg); ss != nil {
+		ss.fillRoundRectBorder(rectT{0, 0, bw, bh}, scaleDPI(6, dpi), max(1, scaleDPI(1, dpi)), fill, border)
+		ss.flushToDC(memDC, 0, 0, bw, bh)
+		ss.close()
+	} else {
+		fillRoundRectGDI(memDC, rectT{0, 0, bw, bh}, scaleDPI(6, dpi), fill)
+	}
+	g32("SetBkMode").Call(memDC, 1)
+	drawTextRect(memDC, font, txtColor, label, rectT{0, 0, bw, bh}, dtCenter|dtVCenter|dtSingleLine|dtEndEllipsis)
+	g32("BitBlt").Call(dis.HDC, uintptr(rc.Left), uintptr(rc.Top), uintptr(bw), uintptr(bh), memDC, 0, 0, 0x00CC0020)
 }
 
 func (w *logWindow) handleCommand(id int) {
@@ -681,6 +825,16 @@ func (w *logWindow) handleCommand(id int) {
 
 func wndProc(hwnd windows.Handle, msg uint32, wparam uintptr, lparam unsafe.Pointer) uintptr {
 	switch msg {
+	case wmEraseBkgnd:
+		return 1
+	case wmPaint:
+		lw.paintBg(hwnd)
+		return 0
+	case wmDrawItem:
+		if lparam != nil {
+			lw.drawButton((*drawItemStructT)(lparam))
+			return 1
+		}
 	case wmSize:
 		lw.layout()
 		return 0

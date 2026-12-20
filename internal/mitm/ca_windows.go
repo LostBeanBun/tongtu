@@ -12,8 +12,9 @@ import (
 )
 
 func hiddenCmd(ctx context.Context, name string, args ...string) *exec.Cmd {
+	const createNoWindow = 0x08000000
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow, HideWindow: true}
 	return cmd
 }
 

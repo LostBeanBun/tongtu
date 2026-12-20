@@ -191,7 +191,7 @@ var startCmd = &cobra.Command{
 		useUIWindow := hasLogWindow && !(runtime.GOOS == "darwin" && flagNoTray)
 		if useUIWindow {
 			setWindowStatus(windowStatusOf(a, cfg))
-			wireWindowActions(a, cfg, signalQuit)
+			wireWindowActions(a, cfg, log, signalQuit)
 			go refreshWindowStatus(a, cfg, watchStop)
 		}
 		sig := make(chan os.Signal, 1)
@@ -282,7 +282,9 @@ func bringUpUI(ready <-chan struct{}, log *slog.Logger, show bool) {
 			log.Warn("无法创建界面窗口，保留控制台窗口以便查看日志", "err", err)
 			return
 		}
-		if show {
+		// Windows 托盘模式下静默驻留托盘（不主动弹出日志窗口黑框），需要时左键或右键托盘打开快捷面板；
+		// macOS 仍按原行为展示菜单栏玻璃面板。
+		if show && runtime.GOOS != "windows" {
 			if err := showLogWindow(); err != nil {
 				log.Warn("显示界面窗口失败（可从托盘菜单重试）", "err", err)
 			}
@@ -290,15 +292,15 @@ func bringUpUI(ready <-chan struct{}, log *slog.Logger, show bool) {
 	}
 	if detachConsole() {
 		log.Info("已从启动它的终端分离：关闭该终端窗口不再影响通途",
-			"退出", "托盘右键 → 退出（或执行 tongtu stop）")
+			"退出", "点击托盘图标 → 退出（或执行 tongtu stop）")
 	} else if !consoleAttached() {
 		log.Info("界面已就绪，通途不依赖终端运行",
-			"说明", "关闭终端窗口不影响通途", "退出", "托盘右键 → 退出（或执行 tongtu stop）")
+			"说明", "关闭终端窗口不影响通途", "退出", "点击托盘图标 → 退出（或执行 tongtu stop）")
 	} else {
 		log.Debug("界面已就绪，但仍连接着启动它的控制台",
 			"说明", "该控制台关闭时会一并结束通途（GUI 方式启动不会出现这种情况）")
 	}
-	log.Debug("界面窗口已就绪", "可见", show)
+	log.Debug("界面窗口已就绪", "可见", show && runtime.GOOS != "windows")
 }
 
 func ensureMITMCert(cfg *config.Config, log *slog.Logger, interactive bool) (*mitm.CA, string) {
@@ -446,7 +448,7 @@ func refreshWindowStatus(a *app.App, cfg *config.Config, quit <-chan struct{}) {
 	}
 }
 
-func wireWindowActions(a *app.App, cfg *config.Config, quit func()) {
+func wireWindowActions(a *app.App, cfg *config.Config, log *slog.Logger, quit func()) {
 	setWindowActionsHook(func() windowActions {
 		return windowActions{
 			ToggleMode: func(id string, on bool) error {
@@ -481,6 +483,7 @@ func wireWindowActions(a *app.App, cfg *config.Config, quit func()) {
 				}
 				return ""
 			},
+			CheckUpdate: func() { checkUpdateDialog(log, a.ProxyAddr()) },
 		}
 	})
 }

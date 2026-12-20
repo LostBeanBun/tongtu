@@ -80,4 +80,21 @@ func TestFlyoutPaletteContrast(t *testing.T) {
 	if dark.switchOffBorder == dark.bg || dark.switchOffThumb == dark.bg {
 		t.Error("深色模式下关闭态开关边框与滑块不能与底色相同")
 	}
+	accDark, _, txtDark := adjustAccentForTheme(0x00402010, true)
+	if accDark == 0x00402010 || txtDark == 0 {
+		t.Errorf("深色模式过暗强调色应自动提亮: accent=0x%06X text=0x%06X", accDark, txtDark)
+	}
+}
+
+func TestShouldAttachParentConsole(t *testing.T) {
+	for _, args := range [][]string{nil, {"start"}, {"--hidden"}, {"start", "--hidden"}, {"__guard"}, {"__recover"}} {
+		if shouldAttachParentConsole(args) {
+			t.Errorf("GUI/后台启动参数 %v 不应附加父控制台（避免黑框）", args)
+		}
+	}
+	for _, args := range [][]string{{"status"}, {"version"}, {"test"}, {"config", "check"}, {"stop"}, {"--help"}, {"--no-tray"}} {
+		if !shouldAttachParentConsole(args) {
+			t.Errorf("CLI 命令参数 %v 应附加父控制台以输出终端信息", args)
+		}
+	}
 }

@@ -32,6 +32,7 @@ type windowActions struct {
 	PauseFor      func(d time.Duration) error
 	Resume        func() error
 	ProxyAddr     func() string
+	CheckUpdate   func()
 }
 
 var windowActionsHook func() windowActions

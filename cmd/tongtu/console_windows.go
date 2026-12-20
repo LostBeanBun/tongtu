@@ -27,10 +27,13 @@ var (
 	consoleGone               atomic.Bool
 )
 
-// ensureConsole 在 -H windowsgui 编译产物从终端启动时挂载父进程控制台并重绑标准流，
-// 使 tongtu status / version / test / config / stop 在 PowerShell / cmd 中正常输出，
-// 而双击直接启动时父进程无控制台，AttachConsole 返回失败，不弹黑框。
+// ensureConsole 在 -H windowsgui 编译产物以 CLI 子命令方式从终端启动时挂载父进程控制台并重绑标准流，
+// 使 tongtu status / version / test / config / stop 在 PowerShell / cmd 中正常输出；
+// 双击或无子命令启动 GUI 托盘模式时不附加控制台，避免任何终端黑框干扰。
 func ensureConsole() {
+	if !shouldAttachParentConsole(os.Args[1:]) {
+		return
+	}
 	if consoleAttached() {
 		return
 	}
@@ -49,6 +52,23 @@ func ensureConsole() {
 	if in, err := os.OpenFile("CONIN$", os.O_RDONLY, 0); err == nil {
 		os.Stdin = in
 	}
+}
+
+func shouldAttachParentConsole(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	for _, a := range args {
+		if a == "-h" || a == "--help" || a == "--no-tray" {
+			return true
+		}
+		if len(a) > 0 && a[0] != '-' {
+			// 带子命令（status / stop / test / version / config / cert / autostart / pause / resume / reload / pac 等）；
+			// 仅 start 与内部后台命令 __guard / __recover 不需要主动挂载控制台。
+			return a != "start" && a != guardSubcommand && a != recoverSubcommand
+		}
+	}
+	return false
 }
 
 func consoleAvailable() bool {

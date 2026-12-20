@@ -73,7 +73,37 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() erro
 	if runtime.GOOS != "darwin" {
 		systray.SetTitle("通途")
 	}
-	systray.SetTooltip("通途（Tongtu）· 网络加速（Steam / GitHub）")
+	systray.SetTooltip(tooltipText(a.Status()))
+
+	// Windows / macOS 使用原生快捷操作面板覆盖默认托盘菜单：
+	// 左右键点击托盘图标均立即弹出同一个操作面板，不再构建系统默认右键菜单。
+	show := onShow
+	if show == nil {
+		show = onWindow
+	}
+	if show != nil && shouldBindSecondaryTap(runtime.GOOS) {
+		tap := func() {
+			if err := show(); err != nil {
+				go notifyError("通途", "显示界面失败：\n"+err.Error())
+			}
+		}
+		systray.SetOnTapped(tap)
+		systray.SetOnSecondaryTapped(tap)
+		go func() {
+			t := time.NewTicker(3 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-t.C:
+					systray.SetTooltip(tooltipText(a.Status()))
+				}
+			}
+		}()
+		return
+	}
+
 	title := systray.AddMenuItem("通途 网络加速", "右键开关；改动会保存到 config.yaml")
 	title.Disable()
 	systray.AddSeparator()
