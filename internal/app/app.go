@@ -24,13 +24,43 @@ import (
 	"tongtu/internal/sysproxy"
 )
 
+type sysProxyOps struct {
+	held     func(string) (bool, error)
+	enable   func(string) (*sysproxy.Values, error)
+	disable  func(*sysproxy.Values, string) (sysproxy.Outcome, error)
+	retarget func(string) (bool, error)
+	live     func() (*sysproxy.Values, error)
+}
+
 var (
-	sysHeld     = sysproxy.Held
-	sysEnable   = sysproxy.Enable
-	sysDisable  = sysproxy.Disable
-	sysRetarget = sysproxy.Retarget
-	sysLive     = sysproxy.LiveState
+	sysOpsMu sync.RWMutex
+	sysOps   = sysProxyOps{
+		held:     sysproxy.Held,
+		enable:   sysproxy.Enable,
+		disable:  sysproxy.Disable,
+		retarget: sysproxy.Retarget,
+		live:     sysproxy.LiveState,
+	}
 )
+
+func currentSysOps() sysProxyOps {
+	sysOpsMu.RLock()
+	ops := sysOps
+	sysOpsMu.RUnlock()
+	return ops
+}
+
+func setSysOps(ops sysProxyOps) func() {
+	sysOpsMu.Lock()
+	old := sysOps
+	sysOps = ops
+	sysOpsMu.Unlock()
+	return func() {
+		sysOpsMu.Lock()
+		sysOps = old
+		sysOpsMu.Unlock()
+	}
+}
 
 // Status 是状态查询的返回体。
 type Status struct {
@@ -93,6 +123,7 @@ type App struct {
 	stopped        bool
 	cancel         context.CancelFunc
 	loopCtx        context.Context
+	bgWG           sync.WaitGroup
 	health         Health
 	recoverMu      sync.Mutex
 	lastRecover    time.Time
@@ -193,6 +224,9 @@ func (a *App) warmHosts() []string {
 func (a *App) Start() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.stopped {
+		return fmt.Errorf("服务已停止")
+	}
 	if a.ln != nil {
 		return fmt.Errorf("服务已在运行")
 	}
@@ -221,15 +255,20 @@ func (a *App) Start() error {
 		go a.px.Warm(ctx, a.warmHosts(), 4)
 	}
 	a.health = Health{State: HealthOK, CheckedAt: time.Now()}
-	go a.healthLoop(ctx)
+	a.bgWG.Add(1)
+	go func() {
+		defer a.bgWG.Done()
+		a.healthLoop(ctx)
+	}()
 	return nil
 }
 
-// Shutdown 优雅停止：还原系统代理、关闭监听。幂等。
+// Shutdown 优雅停止：等后台巡检退出、还原系统代理、关闭监听。幂等。
 func (a *App) Shutdown(ctx context.Context) error {
 	a.mu.Lock()
 	if a.stopped {
 		a.mu.Unlock()
+		a.bgWG.Wait()
 		return nil
 	}
 	a.stopped = true
@@ -249,6 +288,7 @@ func (a *App) Shutdown(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
+	a.bgWG.Wait()
 	var errs []error
 	if sysOn {
 		if err := a.releaseSysProxy(saved, addr, "系统代理已被其他程序接管，退出时未还原（避免覆盖对方的设置）"); err != nil {
@@ -567,7 +607,7 @@ func (a *App) mergedConfigLocked(path string) *config.Config {
 // takeSysProxyLocked 接管系统代理并记录原值；调用方需持有 a.mu。
 func (a *App) takeSysProxyLocked() error {
 	addr := a.proxyAddr()
-	saved, err := sysEnable(addr)
+	saved, err := currentSysOps().enable(addr)
 	if err != nil {
 		return err
 	}
@@ -584,7 +624,7 @@ func (a *App) sysHeldAddrLocked() string {
 
 // releaseSysProxy 还原系统代理；若已被其他程序接管只提示、不覆盖对方设置。
 func (a *App) releaseSysProxy(saved *sysproxy.Values, addr, notHeldMsg string) error {
-	out, err := sysDisable(saved, addr)
+	out, err := currentSysOps().disable(saved, addr)
 	if err != nil {
 		return err
 	}
@@ -602,7 +642,7 @@ func (a *App) sysProxyHeld() bool {
 }
 
 func (a *App) probeSysHeld(addr string) bool {
-	held, err := sysHeld(addr)
+	held, err := currentSysOps().held(addr)
 	if err != nil {
 		a.log.Debug("读取系统代理状态失败，按仍持有处理", "err", err)
 		return true
@@ -688,7 +728,7 @@ func (a *App) Status() Status {
 	if sysOn {
 		st.SystemProxy = a.probeSysHeld(sysAddr)
 		if !st.SystemProxy {
-			st.ProxyNote = proxyLossNote(sysLive())
+			st.ProxyNote = proxyLossNote(currentSysOps().live())
 		}
 	}
 	return st
@@ -747,7 +787,7 @@ func RecoverStale(log *slog.Logger) {
 		return
 	}
 	if sysproxy.Active() {
-		out, err := sysDisable(nil, "") // 崩溃恢复：原值与校验地址都取自状态文件
+		out, err := currentSysOps().disable(nil, "") // 崩溃恢复：原值与校验地址都取自状态文件
 		switch {
 		case err != nil:
 			log.Error("清理遗留系统代理状态失败", "err", err)
@@ -806,18 +846,27 @@ func setPauseHooks(h func(*App) error, retry time.Duration) func() {
 
 func (a *App) stopPauseTimerLocked() {
 	if a.pauseTimer != nil {
-		a.pauseTimer.Stop()
+		if a.pauseTimer.Stop() {
+			a.bgWG.Done()
+		}
 		a.pauseTimer = nil
 	}
 }
 
 // PauseFor 暂停加速，并在 d 之后自动恢复；d <= 0 表示一直暂停到手动恢复（等同 StopAll）。
 func (a *App) armAutoResumeLocked(d time.Duration) {
+	if a.stopped {
+		return
+	}
 	a.stopPauseTimerLocked()
 	a.pauseGen++
 	gen := a.pauseGen
 	a.pauseUntil = time.Now().Add(d)
-	a.pauseTimer = time.AfterFunc(d, func() { a.autoResume(gen) })
+	a.bgWG.Add(1)
+	a.pauseTimer = time.AfterFunc(d, func() {
+		defer a.bgWG.Done()
+		a.autoResume(gen)
+	})
 }
 
 func (a *App) PauseFor(d time.Duration) error {
@@ -826,6 +875,9 @@ func (a *App) PauseFor(d time.Duration) error {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := a.checkRunningLocked(); err != nil {
+		return err
+	}
 	var err error
 	if !a.paused.active() {
 		err = a.stopAllLocked()
@@ -935,6 +987,9 @@ func (a *App) healthLoop(ctx context.Context) {
 	a.netMu.Lock()
 	a.netFingerprint = networkFingerprint()
 	a.netMu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 	a.CheckHealth()
 	netTick := time.NewTicker(networkPollEvery)
 	healthTick := time.NewTicker(healthCheckEvery)
@@ -945,24 +1000,26 @@ func (a *App) healthLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-netTick.C:
-			a.checkNetworkChange()
+			a.checkNetworkChange(ctx)
 		case <-healthTick.C:
 			a.CheckHealth()
 		}
 	}
 }
 
-func (a *App) checkNetworkChange() {
+func (a *App) checkNetworkChange(ctx context.Context) {
 	fp := networkFingerprint()
 	a.netMu.Lock()
 	prev := a.netFingerprint
 	a.netFingerprint = fp
 	a.netMu.Unlock()
-	if !shouldRecover(prev, fp) {
+	if ctx.Err() != nil || !shouldRecover(prev, fp) {
 		return
 	}
 	a.log.Info("检测到网络接口变化，开始恢复", "reason", "网络接口变化")
+	a.bgWG.Add(1)
 	go func() {
+		defer a.bgWG.Done()
 		if err := a.RecoverNetwork("网络接口变化"); err != nil {
 			a.log.Warn("网络变化恢复未完全成功", "err", err)
 		}
@@ -1006,7 +1063,7 @@ func (a *App) CheckHealth() Health {
 	dnsDead := dnsAllFailed(res.Health())
 	var sysLoss string
 	if sysOn && !a.probeSysHeld(sysAddr) {
-		sysLoss = "系统代理" + proxyLossNote(sysLive())
+		sysLoss = "系统代理" + proxyLossNote(currentSysOps().live())
 	}
 
 	a.mu.Lock()
@@ -1097,7 +1154,7 @@ func (a *App) restartProxyLocked() error {
 		a.log.Warn("代理监听已重新绑定", "旧", oldAddr, "新", newAddr)
 	}
 	if a.sysOn {
-		if changed, rerr := sysRetarget(newAddr); rerr != nil {
+		if changed, rerr := currentSysOps().retarget(newAddr); rerr != nil {
 			a.log.Warn("系统代理换口失败（系统设置可能仍指向旧端口）", "err", rerr)
 		} else {
 			a.sysAddr = newAddr
@@ -1154,11 +1211,12 @@ func (a *App) RecoverNetwork(reason string) error {
 	if a.sysOn {
 		heldAddr := a.sysHeldAddrLocked()
 		targetAddr := a.proxyAddr()
-		if held, err := sysHeld(heldAddr); err != nil {
+		ops := currentSysOps()
+		if held, err := ops.held(heldAddr); err != nil {
 			a.log.Debug("网络恢复：读取系统代理状态失败", "err", err)
 		} else if !held {
 			a.log.Warn("网络恢复：系统代理已被其他程序接管，保持不覆盖")
-		} else if changed, rerr := sysRetarget(targetAddr); rerr != nil {
+		} else if changed, rerr := ops.retarget(targetAddr); rerr != nil {
 			errs = append(errs, fmt.Errorf("更新系统代理地址: %w", rerr))
 		} else {
 			a.sysAddr = targetAddr
@@ -1169,7 +1227,7 @@ func (a *App) RecoverNetwork(reason string) error {
 	}
 	a.lastRecover = time.Now()
 	a.mu.Unlock()
-	if warm && loopCtx != nil {
+	if warm && loopCtx != nil && loopCtx.Err() == nil {
 		go a.px.Warm(loopCtx, warmHosts, 4)
 	}
 	a.log.Info("网络恢复完成", "reason", reason)

@@ -221,8 +221,8 @@ func markPaused(a *App) {
 }
 
 func TestPauseForAutoResumes(t *testing.T) {
-	a, _ := newTestApp(t, nil, false, true)
 	fired := stubPauseExpire(t)
+	a, _ := newTestApp(t, nil, false, true)
 	markPaused(a)
 	must(t, a.PauseFor(40*time.Millisecond))
 	st := a.Status()
@@ -232,8 +232,8 @@ func TestPauseForAutoResumes(t *testing.T) {
 }
 
 func TestManualResumeCancelsPauseTimer(t *testing.T) {
-	a, _ := newTestApp(t, nil, false, true)
 	fired := stubPauseExpire(t)
+	a, _ := newTestApp(t, nil, false, true)
 	markPaused(a)
 	must(t, a.PauseFor(60*time.Millisecond))
 	a.mu.Lock()
@@ -250,8 +250,8 @@ func TestManualResumeCancelsPauseTimer(t *testing.T) {
 }
 
 func TestPauseForRepanArmsNewTimer(t *testing.T) {
-	a, _ := newTestApp(t, nil, false, true)
 	fired := stubPauseExpire(t)
+	a, _ := newTestApp(t, nil, false, true)
 	markPaused(a)
 	must(t, a.PauseFor(40*time.Millisecond))
 	must(t, a.PauseFor(250*time.Millisecond))
@@ -267,8 +267,8 @@ func TestPauseForRepanArmsNewTimer(t *testing.T) {
 }
 
 func TestPauseForZeroKeepsManualPause(t *testing.T) {
-	a, _ := newTestApp(t, nil, false, true)
 	fired := stubPauseExpire(t)
+	a, _ := newTestApp(t, nil, false, true)
 	must(t, a.PauseFor(0))
 	st := a.Status()
 	if st.PauseUntil != 0 {
@@ -282,7 +282,6 @@ func TestPauseForZeroKeepsManualPause(t *testing.T) {
 }
 
 func TestAutoResumeRetriesAfterFailure(t *testing.T) {
-	a, _ := newTestApp(t, nil, false, true)
 	var calls int32
 	restore := setPauseHooks(func(*App) error {
 		if atomic.AddInt32(&calls, 1) == 1 {
@@ -291,6 +290,7 @@ func TestAutoResumeRetriesAfterFailure(t *testing.T) {
 		return nil
 	}, 300*time.Millisecond)
 	t.Cleanup(restore)
+	a, _ := newTestApp(t, nil, false, true)
 	markPaused(a)
 	must(t, a.PauseFor(30*time.Millisecond))
 	waitFor(t, 3*time.Second, func() bool { return atomic.LoadInt32(&calls) >= 1 })
@@ -338,40 +338,39 @@ type fakeSys struct {
 
 func (f *fakeSys) install(t *testing.T) {
 	t.Helper()
-	oldHeld, oldEnable, oldDisable, oldRetarget, oldLive := sysHeld, sysEnable, sysDisable, sysRetarget, sysLive
-	sysHeld = func(string) (bool, error) {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		return f.held, nil
-	}
-	sysLive = func() (*sysproxy.Values, error) {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		return f.live, f.liveErr
-	}
-	sysEnable = func(string) (*sysproxy.Values, error) {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		if f.enableErr != nil {
-			return nil, f.enableErr
-		}
-		f.held = true
-		return &sysproxy.Values{}, nil
-	}
-	sysDisable = func(*sysproxy.Values, string) (sysproxy.Outcome, error) {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		f.disableCalls++
-		if f.disableErr != nil {
-			return sysproxy.NotHeld, f.disableErr
-		}
-		f.held = false
-		return sysproxy.Restored, nil
-	}
-	sysRetarget = func(string) (bool, error) { return false, nil }
-	t.Cleanup(func() {
-		sysHeld, sysEnable, sysDisable, sysRetarget, sysLive = oldHeld, oldEnable, oldDisable, oldRetarget, oldLive
+	restore := setSysOps(sysProxyOps{
+		held: func(string) (bool, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.held, nil
+		},
+		live: func() (*sysproxy.Values, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return f.live, f.liveErr
+		},
+		enable: func(string) (*sysproxy.Values, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.enableErr != nil {
+				return nil, f.enableErr
+			}
+			f.held = true
+			return &sysproxy.Values{}, nil
+		},
+		disable: func(*sysproxy.Values, string) (sysproxy.Outcome, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.disableCalls++
+			if f.disableErr != nil {
+				return sysproxy.NotHeld, f.disableErr
+			}
+			f.held = false
+			return sysproxy.Restored, nil
+		},
+		retarget: func(string) (bool, error) { return false, nil },
 	})
+	t.Cleanup(restore)
 }
 
 func markHeldForTest(a *App) {
@@ -543,6 +542,76 @@ func TestHealthSystemProxyNoteAttribution(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestShutdownWaitsForHealthLoop(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var probeDone, disableWhileProbing atomic.Bool
+	var once sync.Once
+	restore := setSysOps(sysProxyOps{
+		held: func(string) (bool, error) {
+			once.Do(func() { close(started) })
+			<-release
+			probeDone.Store(true)
+			return true, nil
+		},
+		enable: func(string) (*sysproxy.Values, error) { return &sysproxy.Values{}, nil },
+		disable: func(*sysproxy.Values, string) (sysproxy.Outcome, error) {
+			if !probeDone.Load() {
+				disableWhileProbing.Store(true)
+			}
+			return sysproxy.Restored, nil
+		},
+		retarget: func(string) (bool, error) { return false, nil },
+		live:     func() (*sysproxy.Values, error) { return nil, nil },
+	})
+	t.Cleanup(restore)
+
+	rs, err := rules.Load([]string{"steam"})
+	must(t, err)
+	cfg := config.Default()
+	cfg.Listen = "127.0.0.1:0"
+	cfg.SystemProxy, cfg.MITM.Enabled = false, false
+	a := New(Options{Config: cfg, Rules: rs, SysProxy: true, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	must(t, a.Start())
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		shutdownTestApp(t, a)
+	})
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("healthLoop 未触发系统代理探活")
+	}
+
+	shutdownDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		shutdownDone <- a.Shutdown(ctx)
+	}()
+
+	select {
+	case err := <-shutdownDone:
+		t.Fatalf("healthLoop 尚未退出时 Shutdown 提前返回: err=%v probeDone=%v", err, probeDone.Load())
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case err := <-shutdownDone:
+		must(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("释放 healthLoop 后 Shutdown 未能完成")
+	}
+	check(t, probeDone.Load(), "Shutdown 返回后 healthLoop 必须已退出")
+	check(t, !disableWhileProbing.Load(), "Shutdown 应在后台健康探活结束后再还原系统代理")
 }
 
 func TestHealthStoppedAndPaused(t *testing.T) {
