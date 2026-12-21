@@ -64,11 +64,11 @@ func (f *fakeAlert) Confirm(title, msg string) bool {
 }
 
 func TestHostAlertDrivesTrayDialogs(t *testing.T) {
-	old := HostAlert
-	t.Cleanup(func() { HostAlert = old })
+	old := getHostAlert()
+	t.Cleanup(func() { SetHostAlert(old) })
 
 	f := &fakeAlert{}
-	HostAlert = f
+	SetHostAlert(f)
 	if ok, err := EnsureCert(t.TempDir()); err != nil || ok {
 		t.Fatalf("用户取消时不应安装证书：ok=%v err=%v", ok, err)
 	}

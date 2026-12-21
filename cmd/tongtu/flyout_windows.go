@@ -3,11 +3,8 @@
 package main
 
 import (
-	"context"
-	"log/slog"
 	"runtime"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -54,23 +51,43 @@ type flyoutPalette struct {
 	thumb, dot                                      uint32
 }
 
-// systemAccentColor 读取 Windows 11 DWM 强调色（HKCU\Software\Microsoft\Windows\DWM\AccentColor，
-// 注册表值为 0xAABBGGRR，低 24 位即 Win32 COLORREF 0x00BBGGRR）。
+var (
+	accentMu     sync.RWMutex
+	accentLoaded bool
+	accentValue  uint32
+	accentOK     bool
+)
+
+func invalidateAccentCache() {
+	accentMu.Lock()
+	accentLoaded = false
+	accentMu.Unlock()
+}
+
+// systemAccentColor 读取并缓存 Windows 11 DWM 强调色（HKCU\Software\Microsoft\Windows\DWM\AccentColor，
+// 注册表值为 0xAABBGGRR，低 24 位即 Win32 COLORREF 0x00BBGGRR）；主题或设置变化时刷新。
 func systemAccentColor() (uint32, bool) {
-	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\DWM`, registry.QUERY_VALUE)
-	if err != nil {
-		return 0, false
+	accentMu.RLock()
+	if accentLoaded {
+		v, ok := accentValue, accentOK
+		accentMu.RUnlock()
+		return v, ok
 	}
-	defer k.Close()
-	v, _, err := k.GetIntegerValue("AccentColor")
-	if err != nil {
-		return 0, false
+	accentMu.RUnlock()
+
+	var bgr uint32
+	ok := false
+	if k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\DWM`, registry.QUERY_VALUE); err == nil {
+		if v, _, err := k.GetIntegerValue("AccentColor"); err == nil {
+			bgr = uint32(v) & 0x00FFFFFF
+			ok = bgr != 0
+		}
+		k.Close()
 	}
-	bgr := uint32(v) & 0x00FFFFFF
-	if bgr == 0 {
-		return 0, false
-	}
-	return bgr, true
+	accentMu.Lock()
+	accentValue, accentOK, accentLoaded = bgr, ok, true
+	accentMu.Unlock()
+	return bgr, ok
 }
 
 func adjustAccentForTheme(bgr uint32, dark bool) (accent, hover, onText uint32) {
@@ -233,6 +250,8 @@ func ensureGdiplus() bool {
 // 所有圆角、1px 细边框、胶囊开关和圆点都在高分辨率整数坐标下绘制（贝塞尔控制点误差 <0.08%），
 // 最后经 HighQualityBicubic 下采样回屏幕 DC，彻底消除圆角毛刺与棱角。
 type ssCanvas struct {
+	w, h  int32
+	dpi   uint32
 	scale int32
 	bmp   uintptr
 	gfx   uintptr
@@ -259,7 +278,13 @@ func newSSCanvas(w, h int32, dpi uint32, bg uint32) *ssCanvas {
 	gdipSetSmoothingMode.Call(gfx, 4)   // SmoothingModeHighQuality / AntiAlias
 	gdipSetPixelOffsetMode.Call(gfx, 4) // PixelOffsetModeHalf
 	gdipGraphicsClear.Call(gfx, uintptr(toARGB(bg, 0xFF)))
-	return &ssCanvas{scale: scale, bmp: bmp, gfx: gfx}
+	return &ssCanvas{w: w, h: h, dpi: dpi, scale: scale, bmp: bmp, gfx: gfx}
+}
+
+func (c *ssCanvas) clear(bg uint32) {
+	if c != nil && c.gfx != 0 {
+		gdipGraphicsClear.Call(c.gfx, uintptr(toARGB(bg, 0xFF)))
+	}
 }
 
 func (c *ssCanvas) flushToDC(hdc uintptr, x, y, w, h int32) {
@@ -401,6 +426,58 @@ type flyoutWindow struct {
 	busy       atomic.Bool
 	selfTest   atomic.Bool
 	modalCount atomic.Int32
+
+	// 仅在窗口消息循环线程访问的持久绘制缓存，避免鼠标悬停重绘反复分配 10-25MB 超采样位图与 4 个 GDI 字体。
+	ss      *ssCanvas
+	fontDPI uint32
+	fonts   [4]uintptr
+}
+
+func (f *flyoutWindow) acquireSSCanvas(w, h int32, dpi uint32, bg uint32) *ssCanvas {
+	if f.ss != nil && f.ss.w == w && f.ss.h == h && f.ss.dpi == dpi {
+		f.ss.clear(bg)
+		return f.ss
+	}
+	if f.ss != nil {
+		f.ss.close()
+		f.ss = nil
+	}
+	f.ss = newSSCanvas(w, h, dpi, bg)
+	return f.ss
+}
+
+func (f *flyoutWindow) acquireFonts(dpi uint32) [4]uintptr {
+	if f.fontDPI == dpi && f.fonts[0] != 0 {
+		return f.fonts
+	}
+	for i, fn := range f.fonts {
+		if fn != 0 {
+			g32("DeleteObject").Call(fn)
+			f.fonts[i] = 0
+		}
+	}
+	f.fonts = [4]uintptr{
+		makeFlyoutFont(12, 600, dpi),
+		makeFlyoutFont(10, 400, dpi),
+		makeFlyoutFont(9, 400, dpi),
+		makeFlyoutFont(9, 600, dpi),
+	}
+	f.fontDPI = dpi
+	return f.fonts
+}
+
+func (f *flyoutWindow) releaseRenderCache() {
+	if f.ss != nil {
+		f.ss.close()
+		f.ss = nil
+	}
+	for i, fn := range f.fonts {
+		if fn != 0 {
+			g32("DeleteObject").Call(fn)
+			f.fonts[i] = 0
+		}
+	}
+	f.fontDPI = 0
 }
 
 var fw = &flyoutWindow{ready: make(chan struct{})}
@@ -495,6 +572,7 @@ func (f *flyoutWindow) positionAndShow() {
 	var pt pointT
 	u32("GetCursorPos").Call(uintptr(unsafe.Pointer(&pt)))
 	work, dpi := monitorWorkAreaAndDPI(pt, h)
+	invalidateAccentCache()
 	f.mu.Lock()
 	f.dpi = dpi
 	f.dark = systemThemeDark()
@@ -671,8 +749,8 @@ func (f *flyoutWindow) paint(hwnd windows.Handle) {
 	pal := currentFlyoutPalette(dark, st.Level)
 	sc := func(v int32) int32 { return scaleDPI(v, dpi) }
 
-	// 使用 4×/2× 超采样离屏画布绘制全部矢量控件，彻底消除圆角与圆形边缘毛刺。
-	ss := newSSCanvas(w, h, dpi, pal.bg)
+	// 复用持久 4×/2× 超采样离屏画布绘制全部矢量控件，彻底消除圆角与圆形边缘毛刺。
+	ss := f.acquireSSCanvas(w, h, dpi, pal.bg)
 	if ss == nil {
 		bgBrush, _, _ := g32("CreateSolidBrush").Call(uintptr(pal.bg))
 		u32("FillRect").Call(memDC, uintptr(unsafe.Pointer(&cr)), bgBrush)
@@ -765,24 +843,11 @@ func (f *flyoutWindow) paint(hwnd windows.Handle) {
 
 	if ss != nil {
 		ss.flushToDC(memDC, 0, 0, w, h)
-		ss.close()
 	}
 
 	// 文字图层（原生 1× ClearType 渲染，字形锐利清晰）
 	g32("SetBkMode").Call(memDC, 1) // TRANSPARENT
-	fonts := [4]uintptr{
-		makeFlyoutFont(12, 600, dpi),
-		makeFlyoutFont(10, 400, dpi),
-		makeFlyoutFont(9, 400, dpi),
-		makeFlyoutFont(9, 600, dpi),
-	}
-	defer func() {
-		for _, fn := range fonts {
-			if fn != 0 {
-				g32("DeleteObject").Call(fn)
-			}
-		}
-	}()
+	fonts := f.acquireFonts(dpi)
 	for _, tc := range texts {
 		drawTextRect(memDC, fonts[tc.font], tc.color, tc.text, tc.rc, tc.flags)
 	}
@@ -951,37 +1016,58 @@ func (f *flyoutWindow) modalBox(title, msg string, flags uint32) int32 {
 	return messageBox(title, msg, flags)
 }
 
+func (f *flyoutWindow) panel() panelHooks {
+	return panelHooks{
+		busy:       &f.busy,
+		selfTest:   &f.selfTest,
+		alert:      f.modalBox,
+		enterModal: func() { f.modalCount.Add(1) },
+		exitModal:  func() { f.modalCount.Add(-1) },
+		afterTest: func() {
+			f.mu.Lock()
+			h := f.hwnd
+			f.mu.Unlock()
+			if h != 0 {
+				u32("InvalidateRect").Call(uintptr(h), 0, 0)
+			}
+		},
+	}
+}
+
 func (f *flyoutWindow) handleClick(id string) {
 	act := currentWindowActions()
 	switch id {
 	case "master":
-		go f.runMaster(act)
+		f.mu.Lock()
+		paused := f.status.Paused
+		f.mu.Unlock()
+		go f.panel().runMaster(act, !paused)
 	case uiIDSys, uiIDMITM, "steam", "github", "autostart":
-		go f.runToggle(act, id)
+		f.mu.Lock()
+		st := f.status
+		f.mu.Unlock()
+		var target bool
+		switch id {
+		case uiIDSys, uiIDMITM:
+			target = !st.onOf(id)
+		case "steam", "github":
+			target = !slices.Contains(st.Services, id)
+		case "autostart":
+			target = !st.Autostart
+		}
+		go f.panel().runToggle(act, id, target)
 	case "selftest":
 		f.hide()
-		go f.runSelfTest(act)
+		go f.panel().runSelfTest(act)
 	case "logwin":
 		f.hide()
 		go func() { _ = showLogWindow() }()
 	case "config":
 		f.hide()
-		go func() {
-			if act.OpenConfig != nil {
-				if err := act.OpenConfig(); err != nil {
-					messageBox("通途 Tongtu — 打开配置文件失败", err.Error(), mbOK|mbIconError)
-				}
-			}
-		}()
+		go runOpenConfig(act, messageBox)
 	case "copy":
 		f.hide()
-		go func() {
-			if act.CopyAddr != nil {
-				if err := act.CopyAddr(); err != nil {
-					messageBox("通途 Tongtu — 复制代理地址", err.Error(), mbOK|mbIconError)
-				}
-			}
-		}()
+		go runCopyAddr(act, messageBox)
 	case "update":
 		f.hide()
 		if act.CheckUpdate != nil {
@@ -993,102 +1079,6 @@ func (f *flyoutWindow) handleClick(id string) {
 			act.Quit()
 		}
 	}
-}
-
-func (f *flyoutWindow) runMaster(act windowActions) {
-	if !f.busy.CompareAndSwap(false, true) {
-		return
-	}
-	defer f.busy.Store(false)
-	f.mu.Lock()
-	paused := f.status.Paused
-	f.mu.Unlock()
-	var err error
-	if paused {
-		if act.Resume != nil {
-			err = act.Resume()
-		}
-	} else if act.StopAll != nil {
-		err = act.StopAll()
-	}
-	if err != nil {
-		slog.Warn("快捷面板操作失败", "action", "暂停/恢复", "err", err)
-		f.modalBox("通途 Tongtu — 操作失败", err.Error(), mbOK|mbIconError)
-	}
-	if act.Refresh != nil {
-		act.Refresh()
-	}
-}
-
-func (f *flyoutWindow) runToggle(act windowActions, id string) {
-	if !f.busy.CompareAndSwap(false, true) {
-		return
-	}
-	defer f.busy.Store(false)
-	f.mu.Lock()
-	st := f.status
-	f.mu.Unlock()
-	var err error
-	switch id {
-	case uiIDSys, uiIDMITM:
-		if act.ToggleMode == nil {
-			return
-		}
-		on := !st.onOf(id)
-		if on && id == uiIDMITM && act.EnsureCert != nil {
-			f.modalCount.Add(1)
-			ok, cerr := act.EnsureCert()
-			f.modalCount.Add(-1)
-			if cerr != nil {
-				slog.Warn("安装根证书失败", "err", cerr)
-				f.modalBox("通途 Tongtu — 安装根证书失败", cerr.Error(), mbOK|mbIconError)
-			}
-			if cerr != nil || !ok {
-				if act.Refresh != nil {
-					act.Refresh()
-				}
-				return
-			}
-		}
-		err = act.ToggleMode(id, on)
-	case "steam", "github":
-		if act.ToggleService != nil {
-			err = act.ToggleService(id, !slices.Contains(st.Services, id))
-		}
-	case "autostart":
-		if act.SetAutostart != nil {
-			err = act.SetAutostart(!st.Autostart)
-		}
-	}
-	if err != nil {
-		slog.Warn("快捷面板操作失败", "action", id, "err", err)
-		f.modalBox("通途 Tongtu — 操作失败", err.Error(), mbOK|mbIconError)
-	}
-	if act.Refresh != nil {
-		act.Refresh()
-	}
-}
-
-func (f *flyoutWindow) runSelfTest(act windowActions) {
-	if act.SelfTest == nil || !f.selfTest.CompareAndSwap(false, true) {
-		return
-	}
-	defer func() {
-		f.selfTest.Store(false)
-		f.mu.Lock()
-		h := f.hwnd
-		f.mu.Unlock()
-		if h != 0 {
-			u32("InvalidateRect").Call(uintptr(h), 0, 0)
-		}
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), selfCheckTimeout+15*time.Second)
-	defer cancel()
-	rows := act.SelfTest(ctx)
-	if len(rows) == 0 {
-		return
-	}
-	messageBox("通途 Tongtu — 自检结果", strings.TrimSpace(renderSummaryText("", selfCheckRows(rows))), mbOK|mbIconInformation)
 }
 
 type trackMouseEventT struct {
@@ -1192,6 +1182,7 @@ func flyoutWndProc(hwnd windows.Handle, msg uint32, wparam uintptr, lparam unsaf
 		u32("InvalidateRect").Call(uintptr(hwnd), 0, 0)
 		return 0
 	case wmThemeChanged, wmSettingChg:
+		invalidateAccentCache()
 		fw.mu.Lock()
 		fw.dark = systemThemeDark()
 		fw.mu.Unlock()
@@ -1199,6 +1190,7 @@ func flyoutWndProc(hwnd windows.Handle, msg uint32, wparam uintptr, lparam unsaf
 		u32("InvalidateRect").Call(uintptr(hwnd), 0, 0)
 		return 0
 	case wmAppQuit:
+		fw.releaseRenderCache()
 		u32("DestroyWindow").Call(uintptr(hwnd))
 		u32("PostQuitMessage").Call(0)
 		return 0

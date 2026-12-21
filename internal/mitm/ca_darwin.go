@@ -23,15 +23,7 @@ func loginKeychainPath() string {
 func installedPlatform(ca *CA) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	args := []string{"find-certificate", "-a", "-Z", "-c", ca.CommonName()}
-	if kc := loginKeychainPath(); kc != "" {
-		args = append(args, kc)
-	}
-	out, err := exec.CommandContext(ctx, "security", args...).CombinedOutput()
-	if err != nil {
-		return false, nil
-	}
-	if !strings.Contains(strings.ToUpper(string(out)), ca.Thumbprint()) {
+	if !certPresentInLoginKeychain(ctx, ca, loginKeychainPath()) {
 		return false, nil
 	}
 	certPath, _ := CertPaths(ca.dir)

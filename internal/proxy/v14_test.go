@@ -305,3 +305,100 @@ func TestRemoteLoopbackTargetBlocked(t *testing.T) {
 	p.ServeHTTP(rr2, req2)
 	check(t, rr2.Code == http.StatusForbidden, "非回环客户端 CONNECT 回环目标应返回 403，实际 %d", rr2.Code)
 }
+
+func TestFragmentConnReassemblesSplitClientHello(t *testing.T) {
+	cSide, sSide := net.Pipe()
+	defer cSide.Close()
+	defer sSide.Close()
+
+	rec := &recordWritesConn{Conn: cSide}
+	frag := &fragmentConn{Conn: rec, opts: FragmentOptions{Size: 16}}
+
+	// 构造 1600B 载荷的 TLS ClientHello 记录并分 3 次 Write 写入（模拟大包/后量子分段）
+	payload := make([]byte, 1600)
+	payload[0] = 0x01 // HandshakeType = ClientHello
+	for i := 1; i < len(payload); i++ {
+		payload[i] = byte(i)
+	}
+	raw := make([]byte, 5+len(payload))
+	raw[0], raw[1], raw[2] = 0x16, 0x03, 0x01
+	binary.BigEndian.PutUint16(raw[3:5], uint16(len(payload)))
+	copy(raw[5:], payload)
+
+	readDone := make(chan []byte, 1)
+	go func() {
+		var reassembled []byte
+		var hdr [5]byte
+		for len(reassembled) < len(payload) {
+			if _, err := io.ReadFull(sSide, hdr[:]); err != nil {
+				readDone <- nil
+				return
+			}
+			n := int(binary.BigEndian.Uint16(hdr[3:5]))
+			part := make([]byte, n)
+			if _, err := io.ReadFull(sSide, part); err != nil {
+				readDone <- nil
+				return
+			}
+			reassembled = append(reassembled, part...)
+		}
+		readDone <- reassembled
+	}()
+
+	// 分三段写入：先写 3 字节头，再写 900 字节，再写剩余字节
+	for _, chunk := range [][]byte{raw[:3], raw[3:903], raw[903:]} {
+		n, err := frag.Write(chunk)
+		must(t, err)
+		check(t, n == len(chunk), "Write 返回长度异常: %d vs %d", n, len(chunk))
+	}
+	got := <-readDone
+	check(t, bytes.Equal(got, payload), "多包拼装并分片后的 ClientHello 载荷不一致")
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	check(t, len(rec.writes) == 100, "1600B 按 16B 分片应产生 100 条 TLS 记录，实际 %d", len(rec.writes))
+}
+
+func TestMITMRejectsAbsoluteURIHostMismatch(t *testing.T) {
+	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))
+	defer up.Close()
+	u, err := url.Parse(up.URL)
+	must(t, err)
+
+	ca, err := mitm.LoadOrCreate(t.TempDir())
+	must(t, err)
+	p := NewWithLookup(mustRules(t), failLookup(t, "MITM 不走白名单解析"), discardLog())
+	p.allowLoopback = true
+	p.skipUpstreamVerify = true
+	p.SetLookupAll(func(context.Context, string) []net.IP { return []net.IP{net.IPv4(127, 0, 0, 1)} })
+	p.EnableMITM(ca, func(h string) bool { return h == "github.com" })
+
+	px := httptest.NewServer(p)
+	defer px.Close()
+
+	tc := connectMITMConn(t, px.Listener.Addr().String(),
+		net.JoinHostPort("github.com", u.Port()),
+		&tls.Config{ServerName: "github.com", InsecureSkipVerify: true})
+	resp := readMITMResponse(t, tc, "GET https://evil.example/secret HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n\r\n")
+	defer resp.Body.Close()
+	check(t, resp.StatusCode == http.StatusMisdirectedRequest, "绝对 URI 与 Host 不一致应返回 421，实际 %d", resp.StatusCode)
+}
+
+func TestServePACSanitizesHostHeader(t *testing.T) {
+	rs, err := rules.Load([]string{"github"})
+	must(t, err)
+	p := NewWithLookup(rs, failLookup(t, "PAC 不触发解析"), discardLog())
+
+	req := httptest.NewRequest(http.MethodGet, "/proxy.pac", nil)
+	req.Host = "127.0.0.1:19180; PROXY evil.example:80"
+	ctx := context.WithValue(req.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.IPv4(0, 0, 0, 0), Port: 19180})
+	req = req.WithContext(ctx)
+	rr := httptest.NewRecorder()
+	p.ServeHTTP(rr, req)
+	body := rr.Body.String()
+	check(t, rr.Code == http.StatusOK, "PAC 应返回 200，实际 %d", rr.Code)
+	check(t, !strings.Contains(body, "evil.example"), "恶意 Host 头不应注入 PAC: %s", body)
+	check(t, strings.Contains(body, "PROXY 127.0.0.1:19180; DIRECT"), "非法 Host 应回退到本地监听回环地址: %s", body)
+}

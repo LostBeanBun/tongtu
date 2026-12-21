@@ -7,10 +7,8 @@ import (
 	"fmt"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
-	"net"
 	"os"
 	"strings"
-	"time"
 )
 
 var requiredBypass = []string{"localhost", "127.0.0.1", "::1", "<local>"}
@@ -109,34 +107,6 @@ func disableCorruptState() (Outcome, error) {
 	}
 	_ = os.Remove(StatePath())
 	return DisabledDeadProxy, nil
-}
-
-func deadLocalProxy(v *Values) bool {
-	if v == nil || v.ProxyEnable == nil || *v.ProxyEnable != 1 || v.ProxyServer == nil {
-		return false
-	}
-	addr := strings.TrimSpace(*v.ProxyServer)
-	if addr == "" || strings.ContainsAny(addr, ";=") {
-		return false
-	}
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil || port == "" {
-		return false
-	}
-	switch strings.ToLower(host) {
-	case "localhost", "::1":
-	default:
-		ip := net.ParseIP(host)
-		if ip == nil || !ip.IsLoopback() {
-			return false
-		}
-	}
-	conn, derr := net.DialTimeout("tcp", net.JoinHostPort(host, port), 300*time.Millisecond)
-	if derr == nil {
-		_ = conn.Close()
-		return false // 有人监听：可能是用户自己的本地代理，别动
-	}
-	return true
 }
 
 func mergeBypass(existing *string) string {

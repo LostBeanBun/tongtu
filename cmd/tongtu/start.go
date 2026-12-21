@@ -43,10 +43,12 @@ var startCmd = &cobra.Command{
 				cfg.UpgradedFrom, config.CurrentVersion, configPath(), cfg.UpgradedFrom)
 		}
 		log := newLogger(cfg)
+		defer closeLogFile()
 		rs, err := rules.Load(cfg.Services)
 		if err != nil {
 			return err
 		}
+		controlPortChanged := false
 		switch control.ProbeControlState(cfg.Control) {
 		case control.PortTongtu:
 			return fmt.Errorf("tongtu 已在运行（如需重启请先执行 tongtu stop）")
@@ -54,9 +56,7 @@ var startCmd = &cobra.Command{
 			if addr, ok := control.FreeLoopbackAddr(cfg.Control); ok {
 				log.Warn("控制端口已被其他程序占用，改用空闲端口", "配置", cfg.Control, "实际", addr)
 				cfg.Control = addr
-				if err := config.Save(configPath(), cfg); err != nil {
-					log.Warn("写回控制端口配置失败（tongtu status / stop 可能连不上本实例）", "err", err)
-				}
+				controlPortChanged = true
 			}
 		case control.PortUnknown:
 			return fmt.Errorf("控制端口 %s 上有程序监听，但响应无法识别（可能不是通途，也可能是通途卡顿未响应）；"+
@@ -134,19 +134,8 @@ var startCmd = &cobra.Command{
 		cs := control.New(cfg.Control, a, log)
 		cs.OnShutdown = signalQuit
 		cs.OnReload = func() (bool, error) {
-			next, err := config.LoadReadOnly(configPath())
-			if err != nil {
-				return false, err
-			}
-			if err := next.Validate(); err != nil {
-				return false, err
-			}
-			levelChanged := setLogLevel(next.Log.Level)
-			rulesChanged, err := a.ReloadRules(next)
-			if err != nil {
-				return false, err
-			}
-			return rulesChanged || levelChanged, nil
+			changed, _, err := reloadConfigFile(a, configPath())
+			return changed, err
 		}
 		if err := cs.Start(); err != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -154,6 +143,11 @@ var startCmd = &cobra.Command{
 			_ = a.Shutdown(ctx)
 			cleanupEarlyGuard()
 			return err
+		}
+		if controlPortChanged {
+			if err := config.Save(configPath(), cfg); err != nil {
+				log.Warn("写回控制端口配置失败（tongtu status / stop 可能连不上本实例）", "err", err)
+			}
 		}
 		watchStop := make(chan struct{})
 		defer close(watchStop)
@@ -223,13 +217,12 @@ var startCmd = &cobra.Command{
 			return nil
 		}
 		if !flagNoTray {
-			var toggleWindow, showWindow func() error
+			var showWindow func() error
 			if hasLogWindow {
-				toggleWindow = toggleLogWindow
 				showWindow = trayLeftClick
 			}
 			ready := make(chan struct{}, 1)
-			fmt.Println("  托盘图标已就绪（右键可退出并还原系统设置）")
+			fmt.Println("  托盘图标已就绪（点击托盘图标可打开快捷面板，右键退出可还原系统设置）")
 			fmt.Println("  按 Ctrl+C 停止")
 			go bringUpUI(ready, log, !flagHidden)
 			shutdownErr := make(chan error, 1)
@@ -247,7 +240,7 @@ var startCmd = &cobra.Command{
 				case ready <- struct{}{}:
 				default:
 				}
-			}, toggleWindow, showWindow, func() {
+			}, showWindow, func() {
 				checkUpdateDialog(log, a.ProxyAddr())
 			})
 			signalQuit()
@@ -465,10 +458,11 @@ func wireWindowActions(a *app.App, cfg *config.Config, log *slog.Logger, quit fu
 			OpenConfig:    func() error { return tray.OpenInNotepad(a.ConfigPath()) },
 			CopyAddr: func() error {
 				st := a.Status()
-				if !st.Running || st.Listen == "" {
+				addr := a.ProxyAddr()
+				if !st.Running || addr == "" {
 					return fmt.Errorf("本地代理还没启动，暂时没有地址可复制")
 				}
-				return clipboard.Copy("http://" + st.Listen)
+				return clipboard.Copy("http://" + addr)
 			},
 			Quit:       quit,
 			Refresh:    func() { setWindowStatus(windowStatusOf(a, cfg)) },
@@ -479,7 +473,7 @@ func wireWindowActions(a *app.App, cfg *config.Config, log *slog.Logger, quit fu
 			Resume:     a.Resume,
 			ProxyAddr: func() string {
 				if st := a.Status(); st.Running {
-					return st.Listen
+					return a.ProxyAddr()
 				}
 				return ""
 			},

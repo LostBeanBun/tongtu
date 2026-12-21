@@ -26,6 +26,36 @@
 | `0.x.y` | 功能成型但未定稿 | 新增功能抬 minor，修复抬 patch；配置版本号（`config.yaml` 的 `version`）变更时会先备份、再保留用户设置升级 |
 | `1.0.0` | 可发布 | 配置格式与命令行为向后兼容；破坏性变更必须抬 major 并在本文件写明迁移方法 |
 
+## [1.4.1] - 2026-12-21
+
+> 主题：**稳定性加固、热路径优化与代码瘦身**——修复多包 TLS 分片失效、MITM 绝对 URI 校验与通配监听规范化，
+> 降低每连接内存与 Windows 面板重绘开销，清理过期抽象与死代码，并补齐 macOS 面板「检查更新」与文档一致性。
+
+### 安全与稳定性修复
+
+- **TLS ClientHello 多包拼装与有界休眠**：`fragmentConn` 支持跨多次 `Write` 缓冲拼装大号 ClientHello（如后量子 ML-KEM 握手包 >1460B 或拆分记录头），消除静默退化为不分片的问题；单次分片累计休眠加 2s 上限防止极端配置阻塞协程。
+- **MITM 绝对 URI 越权与首包超时修复**：MITM 隧道处理器校验绝对 URI 主机名与 `Host` 一致并强制覆盖出站目标，杜绝借绝对 URI 绕过反代白名单；`serveMITMOrPassthrough` 在首包 `Peek(2)` 失败时立即关闭返回，不再跌入二次 15 秒握手超时。
+- **PAC `Host` 头校验与混合监听关闭排水**：`servePAC` 严格校验 `r.Host` 拒绝空白与 `;` 注入并回退到规范化本地监听地址；`mixedListener.Close()` 排空关闭队列中尚未消费的连接防止 FD 泄漏。
+- **通配监听地址跨端一致规范化**：统一通过 `app.LocalDialAddr` 处理 `0.0.0.0:port` / `:port` / `[::]:port`，修复 `tongtu test`、`tongtu pac`、更新检查代理与托盘/面板「复制代理地址」在通配监听下的失效问题。
+- **配置与解析边界修复**：`tongtu config check` 补齐 `dns.endpoints: []` 与 `fragment.size: 0` 检查并与 `Validate()` 校验口径对齐；`LookupAllUncached` 在调用方取消时不再把残缺/仅静态 hosts 结果写入缓存；`start` 在控制服务绑定成功后再写回换口后的 `control` 配置。
+- **跨平台界面、自启与资源修复**：
+  - macOS 玻璃面板补齐「检查更新」操作行，修复开启「无 SNI 反代」后取消证书安装导致开关视觉卡死在开启态的问题；
+  - Windows 修复 `tongtu --config <path> start` 误附加父控制台的问题，日志窗口按钮操作错误不再静默吞错；
+  - Linux 自启 `.desktop` 读取反转义 `%%`，与写入转义对称；
+  - 优雅退出时关闭日志文件句柄，为 `guard.log` 增加 1MB 轮转上限；`update.WithProxy` 临时客户端在检查完成后释放空闲连接；`HostAlert` 与 `windowActionsHook` 补齐并发锁保护。
+
+### 性能优化
+
+- **单端口连接内存瘦身**：`mixedListener` 改用栈上 1 字节窥探 + 16 字节 `firstByteConn`，并配合 `drainBuffered` 在排空后释放 `bufio.Reader`，消除每条 HTTP/HTTPS/MITM 活跃连接常驻 4KB–8KB 缓冲。
+- **解析器热路径读写锁优化**：`negativeFromCache` 与 `unionOrder` 改用 `RLock()` 快路径，`remoteHosts` 改用 `sync.RWMutex`，`mergeRemote` 在无静态/远程覆盖时零分配直返；DoH 非 200 响应排空少量响应体以复用 keep-alive。
+- **Windows 快捷面板零分配重绘**：缓存 DWM 系统强调色、按 DPI 缓存 4 个 `HFONT`、复用持久超采样 `ssCanvas` 并在退出时释放，消除鼠标悬停切换行时反复读取注册表与分配 11–25MB 位图。
+- **降低 `App.mu` 锁竞争与巡检开销**：`Status()` 与 `CheckHealth()` 将外部系统代理查询与 TCP 探活移出 `a.mu`；`watchGuard` 改用轻量 `SystemProxyActive()`，不再每 1.5s 拷贝排序 2000 条主机流量；`selfcheck` 预编译反代规则、`rules.Matcher` 缓存 PAC 规则体、`sysproxy_linux` 缓存桌面后端检测结果。
+
+### 精简与文档
+
+- **清理死代码与重复抽象**：移除未接线的 `CustomSite` CRUD、`NormalizePattern`、`SaveConfig`、`PauseDeadline`、`Probe`、`LookupPublic`/`ResolveSet`、`Set.Services`、未渲染过的 `logStyle`/`logSpan` 富文本日志抽象、全平台不可达的托盘 `onWindow`/`toggleLogWindow` 分支及冗余 `httpsViaProxy`；收敛 Windows / macOS 面板共用的 `panelHooks` 编排逻辑（移入 `cmd/tongtu/panel_ui.go`）、`config.Load`/`LoadReadOnly` 公共解析、`sysproxy.deadLocalProxy`、`mitm/ca_darwin` 钥匙串查询、`control` JSON 错误响应与配置热重载逻辑。
+- **CI 与文档对齐**：`.github/workflows/ci.yml` 三平台常规检查补入 `staticcheck`；同步更新 `README.md` 与 `USAGE.md`（修正托盘统一面板、Windows 静默驻留、补全 Linux 平台说明，清理过时 `:443` 与失效锚点）。
+
 ## [1.4.0] - 2026-12-20
 
 > 主题：**混合代理、免证书 TLS 分片、PAC 分流与全平台安全质量加固**——同端口新增 SOCKS5 与 `/proxy.pac`，

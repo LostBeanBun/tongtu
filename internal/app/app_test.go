@@ -18,7 +18,6 @@ import (
 	"tongtu/internal/config"
 	"tongtu/internal/resolver"
 	"tongtu/internal/rules"
-	"tongtu/internal/selfcheck"
 	"tongtu/internal/sysproxy"
 )
 
@@ -199,42 +198,6 @@ func TestStopAllWhenNothingOn(t *testing.T) {
 	check(t, a.Status().Paused, "Status 未报告暂停状态")
 }
 
-func TestCustomSiteLifecycle(t *testing.T) {
-	a, path := newTestApp(t, nil, true, true)
-	check(t, len(a.CustomSites()) == 0, "初始不该有自定义站点")
-	p, err := a.AddCustomSite("  https://My.Site.com/some/path?q=1  ")
-	must(t, err)
-	check(t, p == "my.site.com", "应规范化为 my.site.com，实际 %q", p)
-	sites := a.CustomSites()
-	check(t, len(sites) == 1 && sites[0].Pattern == "my.site.com" && !sites[0].MITM && a.rs.Match("my.site.com"), "添加后状态异常: %+v", sites)
-	_, e1 := a.AddCustomSite("my.site.com")
-	_, e2 := a.AddCustomSite("my.*.site.com")
-	check(t, e1 != nil && e2 != nil, "重复或非法通配应报错")
-	must(t, a.SetCustomSiteMITM("my.site.com", true))
-	sites = a.CustomSites()
-	check(t, len(sites) == 1 && sites[0].MITM, "打开反代后列表不对: %+v", sites)
-	cfg, err := config.Load(path)
-	must(t, err)
-	check(t, containsString(cfg.Custom.Domains, "my.site.com") && containsString(cfg.Custom.MITMDomains, "my.site.com") && rules.MatchPatterns("my.site.com", cfg.MITMPatterns()), "配置未写回: %+v", cfg.Custom)
-	must(t, a.SetCustomSiteMITM("my.site.com", false))
-	cfg, _ = config.Load(path)
-	check(t, containsString(cfg.Custom.Domains, "my.site.com") && !containsString(cfg.Custom.MITMDomains, "my.site.com"), "关闭反代后的配置不对: %+v", cfg.Custom)
-	must(t, a.RemoveCustomSite("my.site.com"))
-	check(t, len(a.CustomSites()) == 0 && !a.rs.Match("my.site.com"), "删除后应为空")
-	cfg, _ = config.Load(path)
-	check(t, !containsString(cfg.Custom.Domains, "my.site.com") && !containsString(cfg.Custom.MITMDomains, "my.site.com"), "删除未写回配置: %+v", cfg.Custom)
-	check(t, a.RemoveCustomSite("my.site.com") != nil, "删除不存在的站点应报错")
-}
-
-func TestCustomSitesMergesMITMOnly(t *testing.T) {
-	got := customSitesOf(config.CustomConfig{Domains: []string{"a.com", "b.com"}, MITMDomains: []string{"b.com", "c.com"}})
-	want := []CustomSite{{Pattern: "a.com"}, {Pattern: "b.com", MITM: true}, {Pattern: "c.com", MITM: true}}
-	check(t, len(got) == len(want), "合并后应有 %d 项，实际 %+v", len(want), got)
-	for i := range want {
-		check(t, got[i] == want[i], "第 %d 项应为 %+v，实际 %+v", i, want[i], got[i])
-	}
-}
-
 func stubPauseExpire(t *testing.T) func() int32 {
 	t.Helper()
 	var n int32
@@ -264,10 +227,7 @@ func TestPauseForAutoResumes(t *testing.T) {
 	must(t, a.PauseFor(40*time.Millisecond))
 	st := a.Status()
 	check(t, st.Paused, "设定定时暂停后应处于暂停态")
-	check(t, !(st.PauseUntil == 0), "状态里应有到期时间")
-	if _, ok := a.PauseDeadline(); !ok {
-		t.Fatal("PauseDeadline 应报告定时暂停的到期时间")
-	}
+	check(t, st.PauseUntil != 0, "状态里应有到期时间")
 	waitFor(t, 3*time.Second, func() bool { return fired() == 1 })
 }
 
@@ -280,7 +240,7 @@ func TestManualResumeCancelsPauseTimer(t *testing.T) {
 	a.paused = nil
 	a.mu.Unlock()
 	must(t, a.Resume())
-	if _, ok := a.PauseDeadline(); ok {
+	if a.Status().PauseUntil != 0 {
 		t.Fatal("手动恢复后不该再有到期时间")
 	}
 	time.Sleep(200 * time.Millisecond)
@@ -310,10 +270,11 @@ func TestPauseForZeroKeepsManualPause(t *testing.T) {
 	a, _ := newTestApp(t, nil, false, true)
 	fired := stubPauseExpire(t)
 	must(t, a.PauseFor(0))
-	if _, ok := a.PauseDeadline(); ok {
+	st := a.Status()
+	if st.PauseUntil != 0 {
 		t.Fatal("没有指定时长时不该有到期时间")
 	}
-	check(t, !(a.Status().Paused), "没有任何接管项时暂停是空操作，不该进入暂停态")
+	check(t, !st.Paused, "没有任何接管项时暂停是空操作，不该进入暂停态")
 	time.Sleep(80 * time.Millisecond)
 	if n := fired(); n != 0 {
 		t.Fatalf("不该有定时器触发，实际 %d 次", n)
@@ -334,8 +295,8 @@ func TestAutoResumeRetriesAfterFailure(t *testing.T) {
 	must(t, a.PauseFor(30*time.Millisecond))
 	waitFor(t, 3*time.Second, func() bool { return atomic.LoadInt32(&calls) >= 1 })
 	waitFor(t, 3*time.Second, func() bool {
-		_, ok := a.PauseDeadline()
-		return a.Status().Paused && ok
+		st := a.Status()
+		return st.Paused && st.PauseUntil != 0
 	})
 	waitFor(t, 3*time.Second, func() bool { return atomic.LoadInt32(&calls) >= 2 })
 	time.Sleep(500 * time.Millisecond)
@@ -356,20 +317,17 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool) {
 	t.Fatal("等待条件超时")
 }
 
-func TestProbeCanceledContextReturnsRow(t *testing.T) {
+func TestProbeAllCanceledContext(t *testing.T) {
 	a := &App{cfg: config.Default()}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	row := a.Probe(ctx, "github.com")
-	if row.Host != "github.com" {
-		t.Errorf("Host = %q，期望 github.com", row.Host)
-	}
-	if row.Verdict != selfcheck.VerdictFail {
-		t.Errorf("取消后应返回「不通」，实际 %v", row.Verdict)
+	if rows := a.ProbeAll(ctx, []string{"github.com"}); len(rows) != 0 {
+		t.Errorf("取消的上下文不应执行体检，实际返回 %d 行", len(rows))
 	}
 }
 
 type fakeSys struct {
+	mu           sync.Mutex
 	held         bool
 	disableErr   error
 	enableErr    error
@@ -381,9 +339,19 @@ type fakeSys struct {
 func (f *fakeSys) install(t *testing.T) {
 	t.Helper()
 	oldHeld, oldEnable, oldDisable, oldRetarget, oldLive := sysHeld, sysEnable, sysDisable, sysRetarget, sysLive
-	sysHeld = func(string) (bool, error) { return f.held, nil }
-	sysLive = func() (*sysproxy.Values, error) { return f.live, f.liveErr }
+	sysHeld = func(string) (bool, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.held, nil
+	}
+	sysLive = func() (*sysproxy.Values, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return f.live, f.liveErr
+	}
 	sysEnable = func(string) (*sysproxy.Values, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		if f.enableErr != nil {
 			return nil, f.enableErr
 		}
@@ -391,6 +359,8 @@ func (f *fakeSys) install(t *testing.T) {
 		return &sysproxy.Values{}, nil
 	}
 	sysDisable = func(*sysproxy.Values, string) (sysproxy.Outcome, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		f.disableCalls++
 		if f.disableErr != nil {
 			return sysproxy.NotHeld, f.disableErr
@@ -419,8 +389,11 @@ func TestSetModeDisableFailureKeepsHeld(t *testing.T) {
 	if err := a.SetMode(false); err == nil {
 		t.Fatal("还原失败必须把错误返回给调用方，不能静默报成功")
 	}
-	if fake.disableCalls != 1 {
-		t.Fatalf("应恰好调用一次 Disable，实际 %d 次", fake.disableCalls)
+	fake.mu.Lock()
+	calls := fake.disableCalls
+	fake.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("应恰好调用一次 Disable，实际 %d 次", calls)
 	}
 	st := a.Status()
 	check(t, st.SystemProxy, "还原失败时注册表仍指向通途，Status 不能报「已关闭」（界面会撒谎）")
@@ -564,18 +537,10 @@ func TestHealthSystemProxyNoteAttribution(t *testing.T) {
 			fake.install(t)
 			a, _ := newTestApp(t, nil, true, true)
 			markHeldForTest(a)
-			a.mu.Lock()
-			issues := a.healthIssuesLocked()
-			a.mu.Unlock()
-			for _, iss := range issues {
-				if iss.kind == issueSystemProxy {
-					if iss.reason != c.want {
-						t.Errorf("降级原因应为 %q，实际 %q", c.want, iss.reason)
-					}
-					return
-				}
+			h := a.CheckHealth()
+			if h.State != HealthDegraded || !strings.Contains(h.Reason, c.want) {
+				t.Fatalf("应降级并报出 %q，实际 %+v", c.want, h)
 			}
-			t.Fatalf("应报出 issueSystemProxy，实际 %+v", issues)
 		})
 	}
 }

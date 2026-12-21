@@ -146,6 +146,9 @@ func TestDarwinMITMEnsuresCertFirst(t *testing.T) {
 				},
 			}
 		}
+		lw.mu.Lock()
+		lw.lastKey = "cached-before-cancel"
+		lw.mu.Unlock()
 		darwinDispatchToggle(ttToggleMITM, true)
 		select {
 		case <-done:
@@ -157,6 +160,12 @@ func TestDarwinMITMEnsuresCertFirst(t *testing.T) {
 		}
 		if toggled && (gotID != uiIDMITM || !gotOn) {
 			t.Fatalf("%s：应把 (mitm,true) 交给动作层，实际 (%q,%v)", tc.name, gotID, gotOn)
+		}
+		lw.mu.Lock()
+		cached := lw.lastKey
+		lw.mu.Unlock()
+		if cached != "" {
+			t.Fatalf("%s：刷新前应清空 lastKey 避免开关视觉卡死，实际 %q", tc.name, cached)
 		}
 		waitDarwinIdle(t)
 	}
@@ -209,12 +218,22 @@ func TestDarwinDetailStaysShort(t *testing.T) {
 	}
 }
 
-func TestDarwinQuitAction(t *testing.T) {
+func TestDarwinUpdateAndQuitActions(t *testing.T) {
 	old := windowActionsHook
-	t.Cleanup(func() { windowActionsHook = old })
+	t.Cleanup(func() { setWindowActionsHook(old) })
+	updated := make(chan struct{}, 1)
 	quit := make(chan struct{}, 1)
-	windowActionsHook = func() windowActions {
-		return windowActions{Quit: func() { quit <- struct{}{} }}
+	setWindowActionsHook(func() windowActions {
+		return windowActions{
+			CheckUpdate: func() { updated <- struct{}{} },
+			Quit:        func() { quit <- struct{}{} },
+		}
+	})
+	darwinDispatchAction(ttActionUpdate)
+	select {
+	case <-updated:
+	case <-time.After(2 * time.Second):
+		t.Fatal("点「检查更新」没有触发检查更新")
 	}
 	darwinDispatchAction(ttActionQuit)
 	select {

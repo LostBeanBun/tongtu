@@ -64,8 +64,8 @@ func EnsureCert(dir string) (bool, error) {
 	)
 	return mitm.EnsureInstalled(dir, func(prompt string) bool {
 		msg := prompt + "\n\n是否现在安装？"
-		if HostAlert != nil {
-			return HostAlert.Confirm("通途 Tongtu — 安装根证书", msg)
+		if a := getHostAlert(); a != nil {
+			return a.Confirm("通途 Tongtu — 安装根证书", msg)
 		}
 		return messageBoxYesNo("通途 Tongtu — 安装根证书", msg,
 			mbYesNo|mbIconQuestion|mbSetForeground|mbTopMost)
@@ -87,8 +87,8 @@ func messageBoxYesNo(title, msg string, flags uint32) bool {
 }
 
 func notifyError(title, msg string) {
-	if HostAlert != nil {
-		HostAlert.Notify(title, msg)
+	if a := getHostAlert(); a != nil {
+		a.Notify(title, msg)
 		return
 	}
 	t, err1 := windows.UTF16PtrFromString(title)

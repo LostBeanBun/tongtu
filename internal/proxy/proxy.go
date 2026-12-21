@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"crypto/x509"
 	"fmt"
@@ -138,7 +139,7 @@ func plainRewrite(pr *httputil.ProxyRequest) {
 func mitmRewrite(pr *httputil.ProxyRequest) {
 	// MITM 隧道内必须强制出站 HTTPS，避免绝对 URI http:// 绕过无 SNI 拨号降级明文。
 	pr.Out.URL.Scheme = "https"
-	if pr.Out.URL.Host == "" {
+	if pr.Out.URL.Host == "" || !strings.EqualFold(stripPort(pr.Out.URL.Host), stripPort(pr.Out.Host)) {
 		pr.Out.URL.Host = pr.Out.Host
 	}
 	pr.Out.Header.Del("Proxy-Connection")
@@ -256,17 +257,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) servePAC(w http.ResponseWriter, r *http.Request) {
-	proxyAddr := strings.TrimSpace(r.Host)
+	proxyAddr := validPACProxyAddr(r.Host)
 	if proxyAddr == "" {
 		if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
-			proxyAddr = la.String()
-		}
-	}
-	if h, port, err := net.SplitHostPort(proxyAddr); err == nil {
-		if h == "" || h == "0.0.0.0" {
-			proxyAddr = net.JoinHostPort("127.0.0.1", port)
-		} else if h == "::" {
-			proxyAddr = net.JoinHostPort("::1", port)
+			proxyAddr = validPACProxyAddr(la.String())
 		}
 	}
 	rs := p.ruleSet.Load()
@@ -277,6 +271,24 @@ func (p *Proxy) servePAC(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	_, _ = io.WriteString(w, script)
+}
+
+// validPACProxyAddr 校验并规范化写入 PAC 脚本的 host:port，拒绝非法 Host 头注入 PAC 指令。
+func validPACProxyAddr(raw string) string {
+	addr := strings.TrimSpace(raw)
+	if addr == "" || strings.ContainsAny(addr, " \t\r\n;\"'\\") {
+		return ""
+	}
+	h, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		return ""
+	}
+	if h == "" || h == "0.0.0.0" {
+		h = "127.0.0.1"
+	} else if h == "::" {
+		h = "::1"
+	}
+	return net.JoinHostPort(h, port)
 }
 
 func defaultPortForScheme(scheme string) string {
@@ -398,11 +410,11 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request, hs *hostCo
 		_ = up.Close()
 		return
 	}
-	var clientReader io.Reader = client
-	if br != nil && br.Reader != nil && br.Reader.Buffered() > 0 {
-		clientReader = io.MultiReader(br.Reader, client)
+	var brReader *bufio.Reader
+	if br != nil {
+		brReader = br.Reader
 	}
-	p.startTunnelRelay(client, clientReader, up, target, hs)
+	p.startTunnelRelay(client, drainBuffered(brReader, client), up, target, hs)
 }
 
 // onlyReader / onlyWriter 屏蔽 *net.TCPConn 的 WriterTo / ReaderFrom 实现，

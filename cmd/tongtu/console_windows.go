@@ -58,9 +58,14 @@ func shouldAttachParentConsole(args []string) bool {
 	if len(args) == 0 {
 		return false
 	}
-	for _, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if a == "-h" || a == "--help" || a == "--no-tray" {
 			return true
+		}
+		if a == "--config" {
+			i++ // 跳过 --config 后的路径值参数，避免误判为子命令
+			continue
 		}
 		if len(a) > 0 && a[0] != '-' {
 			// 带子命令（status / stop / test / version / config / cert / autostart / pause / resume / reload / pac 等）；

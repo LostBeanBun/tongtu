@@ -87,12 +87,31 @@ func TestFlyoutPaletteContrast(t *testing.T) {
 }
 
 func TestShouldAttachParentConsole(t *testing.T) {
-	for _, args := range [][]string{nil, {"start"}, {"--hidden"}, {"start", "--hidden"}, {"__guard"}, {"__recover"}} {
+	for _, args := range [][]string{
+		nil,
+		{"start"},
+		{"--hidden"},
+		{"start", "--hidden"},
+		{"--config", `C:\tongtu\config.yaml`},
+		{"--config", `C:\tongtu\config.yaml`, "start"},
+		{"--config", `C:\tongtu\config.yaml`, "--hidden"},
+		{"__guard"},
+		{"__recover"},
+	} {
 		if shouldAttachParentConsole(args) {
 			t.Errorf("GUI/后台启动参数 %v 不应附加父控制台（避免黑框）", args)
 		}
 	}
-	for _, args := range [][]string{{"status"}, {"version"}, {"test"}, {"config", "check"}, {"stop"}, {"--help"}, {"--no-tray"}} {
+	for _, args := range [][]string{
+		{"status"},
+		{"version"},
+		{"test"},
+		{"config", "check"},
+		{"--config", `C:\tongtu\config.yaml`, "status"},
+		{"stop"},
+		{"--help"},
+		{"--no-tray"},
+	} {
 		if !shouldAttachParentConsole(args) {
 			t.Errorf("CLI 命令参数 %v 应附加父控制台以输出终端信息", args)
 		}

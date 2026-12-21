@@ -163,8 +163,12 @@ func (p *Prober) Run(ctx context.Context, hosts []string) []Row {
 			}
 		}
 	}
+	var mitmMatcher *rules.Matcher
+	if p.MITMOn {
+		mitmMatcher = rules.NewMatcher(p.MITMPatterns)
+	}
 	return runProbes(ctx, hosts, workers, func(c context.Context, host string) Row {
-		return p.probeWithClients(c, host, directClient, proxyClient)
+		return p.probeWithClients(c, host, directClient, proxyClient, mitmMatcher)
 	})
 }
 
@@ -215,14 +219,14 @@ schedule:
 	return out
 }
 
-func (p *Prober) probeWithClients(ctx context.Context, host string, directClient, proxyClient *http.Client) Row {
+func (p *Prober) probeWithClients(ctx context.Context, host string, directClient, proxyClient *http.Client, mitmMatcher *rules.Matcher) Row {
 	timeout := p.Timeout
 	if timeout <= 0 {
 		timeout = 20 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	r := Row{Host: host, MITM: mitmMark(p.MITMOn, p.MITMPatterns, host)}
+	r := Row{Host: host, MITM: mitmMark(p.MITMOn, mitmMatcher, host)}
 	if p.Res == nil {
 		r.Direct, r.Proxy = "未测（解析器未初始化）", "未测（解析器未初始化）"
 		r.Verdict = VerdictFail
@@ -279,7 +283,7 @@ func (p *Prober) probeWithClients(ctx context.Context, host string, directClient
 			if proxyClient != nil {
 				s, err = doHTTPS(ctx, proxyClient, host)
 			} else {
-				s, err = httpsViaProxy(ctx, p.Listen, host)
+				err = fmt.Errorf("无效代理地址 %q", p.Listen)
 			}
 			if err != nil {
 				r.Proxy = "失败: " + shortErr(err)
@@ -302,28 +306,14 @@ func (p *Prober) probeWithClients(ctx context.Context, host string, directClient
 	return r
 }
 
-func mitmMark(mitmOn bool, patterns []string, host string) string {
+func mitmMark(mitmOn bool, matcher *rules.Matcher, host string) string {
 	if !mitmOn {
 		return "未启用"
 	}
-	if rules.MatchPatterns(host, patterns) {
+	if matcher != nil && matcher.Match(host) {
 		return "✓"
 	}
 	return "–"
-}
-
-func httpsViaProxy(ctx context.Context, proxyAddr, host string) (string, error) {
-	addr := normalizeProxyAddr(proxyAddr)
-	if addr == "" {
-		return "", fmt.Errorf("无效代理地址 %q", proxyAddr)
-	}
-	u, err := url.Parse("http://" + addr)
-	if err != nil {
-		return "", err
-	}
-	c := httpsClient(http.ProxyURL(u))
-	defer c.CloseIdleConnections()
-	return doHTTPS(ctx, c, host)
 }
 
 // normalizeProxyAddr 把 ":19180" / "0.0.0.0:19180" / "[::]:19180" 等通配监听地址转成可拨号的回环地址。

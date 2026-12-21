@@ -27,8 +27,8 @@ func openInNotepad(path string) error { return openPath(path) }
 
 func notifyError(title, msg string) {
 	log.Printf("[%s] %s", title, msg)
-	if HostAlert != nil {
-		HostAlert.Notify(title, msg)
+	if a := getHostAlert(); a != nil {
+		a.Notify(title, msg)
 		return
 	}
 	switch runtime.GOOS {
@@ -55,8 +55,8 @@ func notifyError(title, msg string) {
 func EnsureCert(dir string) (bool, error) {
 	return mitm.EnsureInstalled(dir, func(prompt string) bool {
 		msg := prompt + "\n\n是否现在安装？"
-		if HostAlert != nil {
-			return HostAlert.Confirm("通途 Tongtu — 安装根证书", msg)
+		if a := getHostAlert(); a != nil {
+			return a.Confirm("通途 Tongtu — 安装根证书", msg)
 		}
 		switch runtime.GOOS {
 		case "darwin":

@@ -76,58 +76,6 @@ func TestFailoverToSecondEndpoint(t *testing.T) {
 	}
 }
 
-func TestLookupPublicFiltersPrivate(t *testing.T) {
-	srv, _ := fakeDoH(t, "192.168.1.10")
-	r := newTestResolver(srv.URL)
-	if _, err := r.LookupPublic(context.Background(), "steamcommunity.com"); err == nil {
-		t.Fatal("私网地址应被 LookupPublic 拒绝")
-	}
-	if _, err := r.Lookup(context.Background(), "steamcommunity.com"); err != nil {
-		t.Fatalf("Lookup: %v", err)
-	}
-}
-
-func TestPublicV4DropsIPv6AndPrivate(t *testing.T) {
-	ips := []net.IP{
-		net.ParseIP("140.82.112.3"),        // 公网 v4：保留
-		net.ParseIP("::ffff:140.82.113.3"), // 4-in-6：压成 v4 保留
-		net.ParseIP("2606:50c0:8002::154"), // 纯 v6：滤掉
-		net.ParseIP("192.168.1.10"),        // 私网：滤掉
-		net.ParseIP("127.0.0.1"),           // 回环：滤掉
-		net.ParseIP("::1"),                 // v6 回环：滤掉
-		net.ParseIP("0.0.0.0"),             // 未指定：滤掉
-	}
-	got := publicV4(ips)
-	if len(got) != 2 {
-		t.Fatalf("期望保留 2 个公网 IPv4，实际 %d: %v", len(got), got)
-	}
-	if got[0].String() != "140.82.112.3" || got[1].String() != "140.82.113.3" {
-		t.Fatalf("保留结果不对: %v", got)
-	}
-	for _, ip := range got {
-		if ip.To4() == nil {
-			t.Fatalf("不应保留 IPv6: %v", ip)
-		}
-	}
-	if out := publicV4([]net.IP{net.ParseIP("2606:50c0:8002::154")}); len(out) != 0 {
-		t.Fatalf("全 v6 输入应返回空: %v", out)
-	}
-}
-
-func TestResolveSet(t *testing.T) {
-	srv, _ := fakeDoH(t, "9.9.9.9")
-	r := newTestResolver(srv.URL)
-	got := r.ResolveSet(context.Background(), []string{"a.example.com", "b.example.com"}, 4)
-	if len(got) != 2 {
-		t.Fatalf("期望解析 2 个主机，实际 %d", len(got))
-	}
-	for h, ips := range got {
-		if len(ips) == 0 || ips[0].String() != "9.9.9.9" {
-			t.Errorf("%s 解析异常: %v", h, ips)
-		}
-	}
-}
-
 func TestHealthReporting(t *testing.T) {
 	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "boom", http.StatusBadGateway)
@@ -314,9 +262,6 @@ func TestNODATAFallsBackToAAAA(t *testing.T) {
 	}
 	if n := hits.Load(); n != 2 {
 		t.Fatalf("缓存命中后不应再请求上游，实际 %d 次", n)
-	}
-	if _, err := r.LookupPublic(ctx, "v6only.example.com"); err == nil {
-		t.Fatal("LookupPublic 应拒绝只有 IPv6 的域名（预热口径只认 IPv4）")
 	}
 }
 

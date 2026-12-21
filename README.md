@@ -17,7 +17,7 @@
 - **开箱即用**：默认仅接管系统代理，无需管理员权限、无需安装证书；同一本地端口（`127.0.0.1:19180`）同时原生支持 **HTTP/HTTPS 与 SOCKS5**，并提供动态 `/proxy.pac` 自动分流脚本。
 - **干净解析与优选**：多端点 DoH 并查 + 静态/远程优选 IP，启动后台预热候选连接。
 - **免证书 TLS 分片 & 可选无 SNI 反代（MITM）**：支持通过 `fragment.enabled: true` 启用标准 TLS ClientHello 分片以无证书绕过部分 SNI 阻断；也保留本地根证书无 SNI 反代（默认关闭，按需开启），出站强制校验上游证书链。
-- **原生交互体验**：Windows 提供原生桌面窗口与托盘面板；macOS 提供菜单栏玻璃面板与右键菜单；CLI 支持 `pause` / `resume` / `reload` / `pac` / `config check`。
+- **原生交互体验**：Windows 提供 Win11 Fluent 快捷面板与按需日志窗口（托盘左右键统一唤出面板，默认静默驻留托盘）；macOS 提供菜单栏玻璃面板（左右键统一唤出）；Linux 提供完整托盘菜单；CLI 支持 `pause` / `resume` / `reload` / `pac` / `config check`。
 - **安全可还原**：异常退出或断电后可自动清理残留的系统代理设置，不覆盖第三方代理工具（如 Clash / v2rayN）接管后的配置。
 - **自定义加速与排除规则**：支持在 `config.yaml` 中配置 `custom.domains` / `mitm_domains`（含 `!sub.example.com` 排除规则），保存即生效。
 

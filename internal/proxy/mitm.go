@@ -49,8 +49,13 @@ func (p *Proxy) EnableMITM(ca *mitm.CA, match func(host string) bool) {
 	mtr.DialTLSContext = p.dialTLSNoSNI
 	mrp := p.reverseProxy(mtr, mitmRewrite, "无 SNI 反代失败", slog.LevelWarn)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !match(stripPort(r.Host)) {
+		host := stripPort(r.Host)
+		if !match(host) {
 			http.Error(w, "host not allowed", http.StatusMisdirectedRequest)
+			return
+		}
+		if r.URL.Host != "" && !strings.EqualFold(stripPort(r.URL.Host), host) {
+			http.Error(w, "host mismatch", http.StatusMisdirectedRequest)
 			return
 		}
 		mrp.ServeHTTP(w, r)
@@ -151,7 +156,12 @@ func (p *Proxy) serveMITMOrPassthrough(client net.Conn, br *bufio.ReadWriter, ta
 	_ = client.SetReadDeadline(time.Now().Add(15 * time.Second))
 	hdr, err := r.Peek(2)
 	_ = client.SetReadDeadline(time.Time{})
-	if err == nil && len(hdr) == 2 && !(hdr[0] == 0x16 && hdr[1] == 0x03) {
+	if err != nil {
+		p.log.Debug("MITM 首包探测失败", "target", target, "err", err)
+		_ = client.Close()
+		return
+	}
+	if len(hdr) == 2 && !(hdr[0] == 0x16 && hdr[1] == 0x03) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		up, derr := p.dialContext(ctx, "tcp", target)
 		cancel()
@@ -164,7 +174,7 @@ func (p *Proxy) serveMITMOrPassthrough(client net.Conn, br *bufio.ReadWriter, ta
 		if hs != nil {
 			cc.hostIn, cc.hostOut = &hs.bytesIn, &hs.bytesOut
 		}
-		p.relayTunnel(client, r, cc)
+		p.relayTunnel(client, drainBuffered(r, client), cc)
 		return
 	}
 	p.serveMITMStream(client, r, defaultPort, hs)
@@ -172,10 +182,7 @@ func (p *Proxy) serveMITMOrPassthrough(client net.Conn, br *bufio.ReadWriter, ta
 
 func (p *Proxy) serveMITMStream(client net.Conn, br *bufio.Reader, defaultPort string, hs *hostCounters) {
 	defer client.Close()
-	var reader io.Reader = client
-	if br != nil && br.Buffered() > 0 {
-		reader = io.MultiReader(br, client)
-	}
+	reader := drainBuffered(br, client)
 	// 客户端连接上的方向与隧道相反：Read 是上传（bytesOut），Write 是下载（bytesIn）。
 	// 统一成「bytes_in = 下载、bytes_out = 上传」，与 CONNECT 隧道和界面 ↓/↑ 保持一致。
 	counted := &countingConn{Conn: &bufConn{Conn: client, r: reader}, in: &p.c.bytesOut, out: &p.c.bytesIn}
@@ -199,9 +206,15 @@ func (p *Proxy) serveMITMStream(client net.Conn, br *bufio.Reader, defaultPort s
 
 func (p *Proxy) withDefaultPort(next http.Handler, port string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if port != "" && r.URL.Host == "" {
-			if _, _, err := net.SplitHostPort(r.Host); err != nil {
-				r.URL.Host = net.JoinHostPort(r.Host, port)
+		if r.Host != "" {
+			if r.URL.Host == "" || strings.EqualFold(stripPort(r.URL.Host), stripPort(r.Host)) {
+				target := r.Host
+				if port != "" {
+					if _, _, err := net.SplitHostPort(target); err != nil {
+						target = net.JoinHostPort(target, port)
+					}
+				}
+				r.URL.Host = target
 			}
 		}
 		next.ServeHTTP(w, r)

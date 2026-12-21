@@ -40,6 +40,8 @@ jobs:
             exit 1
           fi
           go vet ./...
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          "$(go env GOPATH)/bin/staticcheck" ./...
 
       - name: 运行测试
         shell: bash

@@ -82,3 +82,15 @@ func TestCheckReportsProblems(t *testing.T) {
 		t.Errorf("合法静态 IP 不应报错:\n%s", got)
 	}
 }
+
+func TestCheckReportsEmptyEndpointsAndZeroFragmentSize(t *testing.T) {
+	cfg := Default()
+	cfg.DNS.Endpoints = nil
+	cfg.Fragment.Size = 0
+	got := strings.Join(cfg.Check([]string{"steam", "github"}), "\n")
+	for _, want := range []string{"dns.endpoints 不能为空", "fragment.size 应在 1-512 之间"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("检查结果缺少 %q，实际:\n%s", want, got)
+		}
+	}
+}

@@ -5,8 +5,7 @@
 //   2. 操作直接落到现有动作上（系统代理 / 无 SNI 反代 / 服务组 / 自启 / 自检 / 配置 / 退出）。
 //
 // 面板背景按系统能力选择：macOS 26+ 是真正的 Liquid Glass（NSGlassEffectView），
-// 更早的系统退回 NSVisualEffectView 的 HUD 深色玻璃；文字与开关全部用系统控件。
-// 固定深色外观，是为了和截图里的 Liquid Glass 观感一致。
+// 更早的系统退回随系统浅/深色自适应的 NSVisualEffectView 磨砂玻璃；文字与开关全部用系统控件。
 
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
@@ -19,7 +18,7 @@ extern void tongtuUIToggle(int toggle, int on);
 extern void tongtuUIAction(int action);
 
 static const CGFloat TTWidth = 304.0;
-static const CGFloat TTHeight = 450.0;
+static const CGFloat TTHeight = 480.0;
 static const CGFloat TTPad = 16.0;
 static const CGFloat TTShadowPad = 16.0;
 
@@ -459,7 +458,8 @@ static void tt_build(void) {
 	tt_action_row(content, @"自检", 317.0, TT_ACTION_SELFTEST);
 	tt_action_row(content, @"打开配置文件", 347.0, TT_ACTION_CONFIG);
 	tt_action_row(content, @"复制代理地址", 377.0, TT_ACTION_COPY);
-	tt_action_row(content, @"退出", 407.0, TT_ACTION_QUIT);
+	tt_action_row(content, @"检查更新", 407.0, TT_ACTION_UPDATE);
+	tt_action_row(content, @"退出", 437.0, TT_ACTION_QUIT);
 
 	gWindow = [[TTWindow alloc] initWithContentRect:winRect
 	                                      styleMask:NSWindowStyleMaskBorderless
@@ -707,13 +707,7 @@ static void tt_toggle_locked(void) {
 	tt_show_locked();
 }
 
-void tt_ui_toggle(void) {
-	dispatch_async(dispatch_get_main_queue(), ^{
-		tt_toggle_locked();
-	});
-}
-
-// 左键点菜单栏图标：记录图标位置，面板出现在它正下方（多屏时跟随所在屏幕）。
+// 左键/右键点菜单栏图标：记录图标位置，面板出现在它正下方（多屏时跟随所在屏幕）。
 void tt_ui_toggle_at_status(void) {
 	dispatch_async(dispatch_get_main_queue(), ^{
 		gAnchor = [NSEvent mouseLocation];

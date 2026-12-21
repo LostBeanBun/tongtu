@@ -9,7 +9,6 @@ import (
 	"time"
 	"tongtu/internal/app"
 	"tongtu/internal/selfcheck"
-	"tongtu/internal/units"
 	"unicode"
 )
 
@@ -33,16 +32,6 @@ type windowActions struct {
 	Resume        func() error
 	ProxyAddr     func() string
 	CheckUpdate   func()
-}
-
-var windowActionsHook func() windowActions
-
-func setWindowActionsHook(fn func() windowActions) { windowActionsHook = fn }
-func currentWindowActions() windowActions {
-	if windowActionsHook == nil {
-		return windowActions{}
-	}
-	return windowActionsHook()
 }
 
 type windowStateLevel int
@@ -81,15 +70,6 @@ type windowStatusItem struct {
 	On            bool
 }
 
-func (s windowStatus) onOf(action string) bool {
-	for _, it := range s.Items {
-		if it.Action == action {
-			return it.On
-		}
-	}
-	return false
-}
-
 func (s windowStatus) key() string {
 	var b strings.Builder
 	b.WriteString(s.Title + "|" + s.State + "|" + strconv.Itoa(int(s.Level)) + "|")
@@ -120,73 +100,15 @@ func (s windowStatus) key() string {
 
 const selfCheckTimeout = 3 * time.Minute
 
-// statusSummaryLine 生成一行能塞进小面板的摘要：服务组 · 隧道 · 流量 · 运行时长。
-// 完整信息仍在托盘提示和日志里，面板只留扫一眼就够的部分。
-func statusSummaryLine(st windowStatus) string {
-	parts := make([]string, 0, 4)
-	if len(st.Services) > 0 {
-		parts = append(parts, strings.Join(st.Services, "、"))
-	}
-	parts = append(parts, fmt.Sprintf("%d 隧道", st.ActiveTunnels),
-		fmt.Sprintf("↓%s ↑%s", units.Bytes(st.BytesIn), units.Bytes(st.BytesOut)))
-	if st.UptimeSec >= 60 {
-		parts = append(parts, units.Uptime(st.UptimeSec))
-	}
-	return strings.Join(parts, " · ")
-}
-
 func runSelfCheck(ctx context.Context, a *app.App) []selfcheck.Row {
 	ctx, cancel := context.WithTimeout(ctx, selfCheckTimeout)
 	defer cancel()
 	return a.ProbeAll(ctx, selfcheck.DefaultHosts)
 }
 
-func selfCheckRows(rows []selfcheck.Row) []summaryRow {
-	out := make([]summaryRow, 0, len(rows)+1)
-	for _, r := range rows {
-		mark := markWarn
-		if r.Verdict == selfcheck.VerdictOK {
-			mark = markOK
-		}
-		out = append(out, summaryRow{mark, r.Host, r.Describe()})
-	}
-	if len(rows) > 0 {
-		out = append(out, summaryRow{markInfo, "合计", selfcheck.Summary(rows)})
-	}
-	return out
-}
-
-type logStyle int
-
-const (
-	styleText logStyle = iota
-	styleMuted
-	styleFaint
-	styleAccent
-	styleOK
-	styleWarn
-	styleDanger
-)
-
-type logSpan struct {
-	Style logStyle
-	Text  string
-	Bold  bool
-}
-type logLine struct{ Spans []logSpan }
-
-func (l logLine) plain() string {
-	var b strings.Builder
-	for _, s := range l.Spans {
-		b.WriteString(s.Text)
-	}
-	return b.String()
-}
-
 type logSink interface {
-	addLines([]logLine)
+	addLines([]string)
 	addSummary(title string, rows []summaryRow)
-	recentText(n int) string
 }
 
 const (
@@ -197,38 +119,34 @@ const (
 	uiEmptyHint   = "（暂无日志 · 新的运行记录会显示在这里）"
 )
 
-func levelMeta(l slog.Level) (string, logStyle) {
+func levelWord(l slog.Level) string {
 	switch {
 	case l < slog.LevelInfo:
-		return "调试", styleFaint
+		return "调试"
 	case l < slog.LevelWarn:
-		return "信息", styleMuted
+		return "信息"
 	case l < slog.LevelError:
-		return "警告", styleWarn
+		return "警告"
 	default:
-		return "错误", styleDanger
+		return "错误"
 	}
 }
 
-func formatRecord(r slog.Record, extra []slog.Attr, prefix string) []logLine {
+func formatRecord(r slog.Record, extra []slog.Attr, prefix string) []string {
 	attrs := attrStrings(extra, prefix)
 	r.Attrs(func(a slog.Attr) bool { attrs = append(attrs, attrString(a, prefix)...); return true })
-	word, st := levelMeta(r.Level)
-	head := []logSpan{
-		{styleMuted, r.Time.Format(logTimeLayout), false}, {styleMuted, "  ", false},
-		{st, word, r.Level >= slog.LevelWarn},
-		{styleMuted, "  ", false}, {styleText, sanitize(r.Message), false},
-	}
+	head := r.Time.Format(logTimeLayout) + "  " + levelWord(r.Level) + "  " + sanitize(r.Message)
 	if len(attrs) == 0 {
-		return []logLine{{head}}
+		return []string{head}
 	}
 	joined := strings.Join(attrs, logAttrSep)
 	if len(logIndent)+displayWidth(r.Message)+displayWidth(joined)+len(logAttrSep) <= logLineBudget {
-		return []logLine{{append(head, logSpan{styleMuted, logAttrSep + joined, false})}}
+		return []string{head + logAttrSep + joined}
 	}
-	lines := []logLine{{head}}
+	lines := make([]string, 0, 1+len(attrs))
+	lines = append(lines, head)
 	for _, a := range attrs {
-		lines = append(lines, logLine{[]logSpan{{styleMuted, logIndent + "· " + a, false}}})
+		lines = append(lines, logIndent+"· "+a)
 	}
 	return lines
 }
@@ -246,25 +164,22 @@ type summaryRow struct {
 	Label, Value string
 }
 
-func renderSummary(title string, rows []summaryRow) []logLine {
+func renderSummary(title string, rows []summaryRow) []string {
 	if title == "" && len(rows) == 0 {
 		return nil
 	}
-	var out []logLine
+	out := make([]string, 0, len(rows)+1)
 	if title != "" {
-		out = append(out, logLine{[]logSpan{{styleAccent, title, true}}})
+		out = append(out, title)
 	}
 	for _, r := range rows {
-		mark, ms, vs := "·", styleMuted, styleMuted
+		mark := "·"
 		if r.Mark == markOK {
-			mark, ms, vs = "✓", styleOK, styleText
+			mark = "✓"
 		} else if r.Mark == markWarn {
-			mark, ms, vs = "！", styleWarn, styleWarn
+			mark = "！"
 		}
-		out = append(out, logLine{[]logSpan{
-			{styleMuted, "  ", false}, {ms, mark, r.Mark == markWarn}, {styleMuted, " ", false},
-			{styleText, r.Label, false}, {styleMuted, "　", false}, {vs, r.Value, false},
-		}})
+		out = append(out, "  "+mark+" "+r.Label+"　"+r.Value)
 	}
 	return out
 }
@@ -272,7 +187,7 @@ func renderSummary(title string, rows []summaryRow) []logLine {
 func renderSummaryText(title string, rows []summaryRow) string {
 	var b strings.Builder
 	for _, l := range renderSummary(title, rows) {
-		b.WriteString(l.plain())
+		b.WriteString(l)
 		b.WriteByte('\n')
 	}
 	return b.String()

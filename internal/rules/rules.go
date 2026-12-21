@@ -96,13 +96,6 @@ func (s *Set) CustomPatterns() []string {
 	return append([]string(nil), s.custom...)
 }
 
-// Services 返回已启用服务的副本。
-func (s *Set) Services() []Service {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return append([]Service(nil), s.services...)
-}
-
 // Match 判断 host（不含端口）是否命中白名单。
 func (s *Set) Match(host string) bool {
 	return s.cachedMatcher().Match(host)

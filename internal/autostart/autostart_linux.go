@@ -88,7 +88,8 @@ func readDesktopExec(path string) (string, error) {
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "Exec=") {
-			return strings.TrimSpace(strings.TrimPrefix(line, "Exec=")), nil
+			raw := strings.TrimSpace(strings.TrimPrefix(line, "Exec="))
+			return strings.ReplaceAll(raw, "%%", "%"), nil
 		}
 	}
 	return "", nil

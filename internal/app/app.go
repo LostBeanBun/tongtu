@@ -354,9 +354,7 @@ func (a *App) SetMITM(on bool) error {
 		a.unpauseLocked(false, true)
 		a.log.Info("无 SNI 反代已启用")
 	} else {
-		if err := a.disableMITMLocked(); err != nil {
-			return err
-		}
+		a.disableMITMLocked()
 		a.cfg.MITM.Enabled = false
 		a.log.Info("无 SNI 反代已停用")
 	}
@@ -461,7 +459,7 @@ func (a *App) stopAllLocked() error {
 	}
 	var errs []error
 	if p.mitm {
-		_ = a.disableMITMLocked()
+		a.disableMITMLocked()
 	}
 	if p.sys && a.sysOn {
 		if err := a.releaseSysProxy(a.sysSaved, a.sysHeldAddrLocked(), "系统代理已被其他程序接管，暂停时未还原（避免覆盖对方的设置）"); err != nil {
@@ -522,7 +520,7 @@ func (a *App) resumeLocked(trigger string) error {
 	return errors.Join(errs...)
 }
 
-func (a *App) disableMITMLocked() error { a.px.DisableMITM(); a.mitmCa = nil; return nil }
+func (a *App) disableMITMLocked() { a.px.DisableMITM(); a.mitmCa = nil }
 
 // ConfigPath 返回生效的配置文件路径。
 func (a *App) ConfigPath() string {
@@ -600,12 +598,31 @@ func (a *App) sysProxyHeld() bool {
 	if !a.sysOn {
 		return false
 	}
-	held, err := sysHeld(a.sysHeldAddrLocked())
+	return a.probeSysHeld(a.sysHeldAddrLocked())
+}
+
+func (a *App) probeSysHeld(addr string) bool {
+	held, err := sysHeld(addr)
 	if err != nil {
 		a.log.Debug("读取系统代理状态失败，按仍持有处理", "err", err)
 		return true
 	}
 	return held
+}
+
+// SystemProxyActive 轻量判断本实例当前是否持有系统代理（供监护巡检使用，不触发全量主机流量排序）。
+func (a *App) SystemProxyActive() bool {
+	a.mu.Lock()
+	sysOn := a.sysOn
+	addr := ""
+	if sysOn {
+		addr = a.sysHeldAddrLocked()
+	}
+	a.mu.Unlock()
+	if !sysOn {
+		return false
+	}
+	return a.probeSysHeld(addr)
 }
 
 func proxyLossNote(v *sysproxy.Values, err error) string {
@@ -627,22 +644,27 @@ func freeLoopbackAddr(addr string) string {
 	return net.JoinHostPort(host, "0")
 }
 
-// SaveConfig 把当前配置持久化到配置文件（供调用方在改动配置后立即生效）。
-// 写盘口径与托盘操作一致：磁盘为底、只覆盖运行时权威字段（见 saveConfigLocked）。
-func (a *App) SaveConfig() error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	path := a.ConfigPath()
-	return config.Save(path, a.mergedConfigLocked(path))
-}
-
-// Status 返回当前状态快照。
+// Status 返回当前状态快照。外部系统代理探活在释放 a.mu 后执行，避免阻塞并发操作。
 func (a *App) Status() Status {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	st := Status{Running: a.runningLocked(), SystemProxy: a.sysOn && a.sysProxyHeld(), WantSystemProxy: a.wantSysProxy, MITM: a.mitmCa != nil, WantMITM: a.cfg.MITM.Enabled, MITMNote: a.mitmNote, Fragment: a.px.FragmentEnabled(), Services: append([]string(nil), a.svcIDs...), Paused: a.paused.active(), DNS: a.res.Health(), DNSStats: a.res.Stats(), Health: a.health, Proxy: a.px.Snapshot()}
-	if a.sysOn && !st.SystemProxy {
-		st.ProxyNote = proxyLossNote(sysLive())
+	sysOn := a.sysOn
+	sysAddr := ""
+	if sysOn {
+		sysAddr = a.sysHeldAddrLocked()
+	}
+	st := Status{
+		Running:         a.runningLocked(),
+		WantSystemProxy: a.wantSysProxy,
+		MITM:            a.mitmCa != nil,
+		WantMITM:        a.cfg.MITM.Enabled,
+		MITMNote:        a.mitmNote,
+		Fragment:        a.px.FragmentEnabled(),
+		Services:        append([]string(nil), a.svcIDs...),
+		Paused:          a.paused.active(),
+		DNS:             a.res.Health(),
+		DNSStats:        a.res.Stats(),
+		Health:          a.health,
+		Proxy:           a.px.Snapshot(),
 	}
 	if st.Paused {
 		st.Health.State, st.Health.Reason = HealthPaused, ""
@@ -661,6 +683,14 @@ func (a *App) Status() Status {
 	if a.ln != nil {
 		st.Listen = a.ln.Addr().String()
 	}
+	a.mu.Unlock()
+
+	if sysOn {
+		st.SystemProxy = a.probeSysHeld(sysAddr)
+		if !st.SystemProxy {
+			st.ProxyNote = proxyLossNote(sysLive())
+		}
+	}
 	return st
 }
 
@@ -673,14 +703,14 @@ func (a *App) ProxyAddr() string {
 
 func (a *App) proxyAddr() string {
 	if a.ln != nil {
-		return localDialAddr(a.ln.Addr().String())
+		return LocalDialAddr(a.ln.Addr().String())
 	}
-	return localDialAddr(a.cfg.Listen)
+	return LocalDialAddr(a.cfg.Listen)
 }
 
-// localDialAddr 将 0.0.0.0:port / :port / [::]:port 规范化为本机可拨号的回环地址，
+// LocalDialAddr 将 0.0.0.0:port / :port / [::]:port 规范化为本机可拨号的回环地址，
 // 避免 Windows 对通配地址拨号报 WSAEADDRNOTAVAIL 导致健康检查死循环与系统代理不可用。
-func localDialAddr(addr string) string {
+func LocalDialAddr(addr string) string {
 	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
 	if err != nil || port == "" {
 		return addr
@@ -749,137 +779,6 @@ func staleOwnerAlive() (string, bool) {
 }
 
 func equalStrings(a, b []string) bool { return slices.Equal(a, b) }
-
-type CustomSite struct {
-	Pattern string `json:"pattern"`
-	MITM    bool   `json:"mitm"` // 是否同时走无 SNI 反代
-}
-
-// CustomSites 返回当前全部自定义站点：普通白名单与反代名单合并成一行一条。
-func (a *App) CustomSites() []CustomSite {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return customSitesOf(a.cfg.Custom)
-}
-
-func customSitesOf(c config.CustomConfig) []CustomSite {
-	mitm := make(map[string]bool, len(c.MITMDomains))
-	for _, d := range c.MITMDomains {
-		mitm[d] = true
-	}
-	out := make([]CustomSite, 0, len(c.Domains)+len(c.MITMDomains))
-	seen := make(map[string]bool, len(c.Domains)+len(c.MITMDomains))
-	for _, d := range c.Domains {
-		if seen[d] {
-			continue
-		}
-		seen[d] = true
-		out = append(out, CustomSite{Pattern: d, MITM: mitm[d]})
-	}
-	for _, d := range c.MITMDomains {
-		if seen[d] {
-			continue
-		}
-		seen[d] = true
-		out = append(out, CustomSite{Pattern: d, MITM: true})
-	}
-	return out
-}
-
-// AddCustomSite 校验并添加一个自定义站点，返回规范化后的域名。
-func (a *App) AddCustomSite(raw string) (string, error) {
-	p, err := config.NormalizePattern(raw)
-	if err != nil {
-		return "", err
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if err := a.checkRunningLocked(); err != nil {
-		return "", err
-	}
-	if containsString(a.cfg.Custom.Domains, p) {
-		return p, fmt.Errorf("%s 已经在自定义站点里", p)
-	}
-	next := a.cfg.Custom
-	next.Domains = append(append([]string(nil), next.Domains...), p)
-	if err := a.applyCustomLocked(next); err != nil {
-		return "", err
-	}
-	a.log.Info("已添加自定义站点", "domain", p)
-	return p, nil
-}
-
-func (a *App) RemoveCustomSite(pattern string) error {
-	p := strings.ToLower(strings.TrimSpace(pattern))
-	if p == "" {
-		return fmt.Errorf("域名不能为空")
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if err := a.checkRunningLocked(); err != nil {
-		return err
-	}
-	next := config.CustomConfig{Domains: removeString(a.cfg.Custom.Domains, p), MITMDomains: removeString(a.cfg.Custom.MITMDomains, p)}
-	if len(next.Domains) == len(a.cfg.Custom.Domains) && len(next.MITMDomains) == len(a.cfg.Custom.MITMDomains) {
-		return fmt.Errorf("%s 不在自定义站点里", p)
-	}
-	if err := a.applyCustomLocked(next); err != nil {
-		return err
-	}
-	a.log.Info("已删除自定义站点", "domain", p)
-	return nil
-}
-
-func (a *App) SetCustomSiteMITM(pattern string, on bool) error {
-	p := strings.ToLower(strings.TrimSpace(pattern))
-	if p == "" {
-		return fmt.Errorf("域名不能为空")
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if err := a.checkRunningLocked(); err != nil {
-		return err
-	}
-	if !containsString(a.cfg.Custom.Domains, p) && !containsString(a.cfg.Custom.MITMDomains, p) {
-		return fmt.Errorf("%s 不在自定义站点里", p)
-	}
-	next := config.CustomConfig{Domains: append([]string(nil), a.cfg.Custom.Domains...), MITMDomains: append([]string(nil), a.cfg.Custom.MITMDomains...)}
-	if on {
-		if !containsString(next.Domains, p) {
-			next.Domains = append(next.Domains, p)
-		}
-		if !containsString(next.MITMDomains, p) {
-			next.MITMDomains = append(next.MITMDomains, p)
-		}
-	} else {
-		next.MITMDomains = removeString(next.MITMDomains, p)
-	}
-	if err := a.applyCustomLocked(next); err != nil {
-		return err
-	}
-	a.log.Info("自定义站点的反代设置已更新", "domain", p, "mitm", on)
-	return nil
-}
-
-func (a *App) applyCustomLocked(next config.CustomConfig) error {
-	rs, err := rules.Load(a.svcIDs)
-	if err != nil {
-		return err
-	}
-	patterns := append(append([]string(nil), next.Domains...), next.MITMDomains...)
-	rs.AddPatterns(patterns)
-	a.applyRulesLocked(rs, a.svcIDs, next, a.cfg.MITM.Domains)
-	a.saveConfigLocked()
-	return nil
-}
-
-func containsString(list []string, s string) bool {
-	return slices.ContainsFunc(list, func(v string) bool { return strings.EqualFold(v, s) })
-}
-
-func removeString(list []string, s string) []string {
-	return slices.DeleteFunc(slices.Clone(list), func(v string) bool { return strings.EqualFold(v, s) })
-}
 
 var (
 	hookMu          sync.Mutex
@@ -972,22 +871,6 @@ func (a *App) autoResume(gen int64) {
 		return
 	}
 	a.CheckHealth()
-}
-
-func (a *App) PauseDeadline() (time.Time, bool) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if !a.paused.active() || a.pauseUntil.IsZero() {
-		return time.Time{}, false
-	}
-	return a.pauseUntil, true
-}
-
-func (a *App) Probe(ctx context.Context, host string) selfcheck.Row {
-	if rows := a.ProbeAll(ctx, []string{host}); len(rows) > 0 {
-		return rows[0]
-	}
-	return selfcheck.Row{Host: host, Verdict: selfcheck.VerdictFail}
 }
 
 // ProbeAll 用运行中的解析器（含 DNS 缓存与端点健康状态）并发体检一组域名，
@@ -1091,15 +974,44 @@ func shouldRecover(prev, next string) bool {
 }
 
 // CheckHealth 执行一次健康检查，并在发现可自愈问题时尝试修复。
-// 返回检查后的快照；并发安全。
+// 外部探活（TCP 拨号 / 系统代理查询）在释放 a.mu 后执行，避免持锁阻塞并发开关与状态查询。
 func (a *App) CheckHealth() Health {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	return a.checkHealthLocked()
-}
-
-func (a *App) checkHealthLocked() Health {
 	now := time.Now()
+	if !a.runningLocked() {
+		a.health.CheckedAt = now
+		a.health.State, a.health.Reason = HealthStopped, ""
+		h := a.health
+		a.mu.Unlock()
+		return h
+	}
+	if a.paused.active() {
+		a.health.CheckedAt = now
+		a.health.State, a.health.Reason = HealthPaused, ""
+		h := a.health
+		a.mu.Unlock()
+		return h
+	}
+	proxyAddr := a.proxyAddr()
+	sysOn := a.sysOn
+	sysAddr := ""
+	if sysOn {
+		sysAddr = a.sysHeldAddrLocked()
+	}
+	lastDNSReset := a.lastDNSReset
+	res := a.res
+	a.mu.Unlock()
+
+	proxyDead := !addrAlive(proxyAddr)
+	dnsDead := dnsAllFailed(res.Health())
+	var sysLoss string
+	if sysOn && !a.probeSysHeld(sysAddr) {
+		sysLoss = "系统代理" + proxyLossNote(sysLive())
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now = time.Now()
 	a.health.CheckedAt = now
 	if !a.runningLocked() {
 		a.health.State, a.health.Reason = HealthStopped, ""
@@ -1109,7 +1021,16 @@ func (a *App) checkHealthLocked() Health {
 		a.health.State, a.health.Reason = HealthPaused, ""
 		return a.health
 	}
-	issues := a.healthIssuesLocked()
+	var issues []healthIssue
+	if proxyDead && a.proxyAddr() == proxyAddr {
+		issues = append(issues, healthIssue{kind: issueProxy, reason: "本地代理监听无响应", healable: true})
+	}
+	if dnsDead {
+		issues = append(issues, healthIssue{kind: issueDNS, reason: "所有 DoH 端点均失败", healable: time.Since(lastDNSReset) >= dnsResetCooldown && time.Since(a.lastDNSReset) >= dnsResetCooldown, actionOnly: true})
+	}
+	if sysLoss != "" && a.sysOn && a.sysHeldAddrLocked() == sysAddr {
+		issues = append(issues, healthIssue{kind: issueSystemProxy, reason: sysLoss, healable: false})
+	}
 	var healed, reasons []string
 	for _, iss := range issues {
 		if !iss.healable {
@@ -1136,20 +1057,6 @@ func (a *App) checkHealthLocked() Health {
 	}
 	a.health.State, a.health.Reason = HealthOK, ""
 	return a.health
-}
-
-func (a *App) healthIssuesLocked() []healthIssue {
-	var out []healthIssue
-	if !addrAlive(a.proxyAddr()) {
-		out = append(out, healthIssue{kind: issueProxy, reason: "本地代理监听无响应", healable: true})
-	}
-	if dnsAllFailed(a.res.Health()) {
-		out = append(out, healthIssue{kind: issueDNS, reason: "所有 DoH 端点均失败", healable: time.Since(a.lastDNSReset) >= dnsResetCooldown, actionOnly: true})
-	}
-	if a.sysOn && !a.sysProxyHeld() {
-		out = append(out, healthIssue{kind: issueSystemProxy, reason: "系统代理" + proxyLossNote(sysLive()), healable: false})
-	}
-	return out
 }
 
 func (a *App) healIssueLocked(iss healthIssue) error {
@@ -1185,7 +1092,7 @@ func (a *App) restartProxyLocked() error {
 		return fmt.Errorf("重新监听 %s 失败: %w", oldListen, err)
 	}
 	a.serveProxyLocked(ln)
-	newAddr := localDialAddr(ln.Addr().String())
+	newAddr := LocalDialAddr(ln.Addr().String())
 	if newAddr != oldAddr {
 		a.log.Warn("代理监听已重新绑定", "旧", oldAddr, "新", newAddr)
 	}

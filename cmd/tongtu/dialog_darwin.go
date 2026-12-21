@@ -17,7 +17,7 @@ import (
 
 // 托盘菜单里的错误提示与装证书确认也走原生 NSAlert：否则同一次操作从面板
 // 点用 AppKit、从菜单点点出 osascript，观感会不一致。
-func init() { tray.HostAlert = nativeAlert{} }
+func init() { tray.SetHostAlert(nativeAlert{}) }
 
 type nativeAlert struct{}
 

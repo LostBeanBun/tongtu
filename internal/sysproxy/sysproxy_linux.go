@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -43,21 +44,30 @@ type linuxProxyState struct {
 	KDENoProxy   string `json:"kde_no_proxy,omitempty"`
 }
 
+var (
+	linuxBackendOnce sync.Once
+	linuxBackendVal  string
+)
+
 func detectLinuxBackend() string {
-	de := strings.ToLower(os.Getenv("XDG_CURRENT_DESKTOP") + " " + os.Getenv("DESKTOP_SESSION"))
-	hasKDE := kdeWriteBin() != "" && kdeReadBin() != ""
-	if strings.Contains(de, "kde") || strings.Contains(de, "plasma") {
-		if hasKDE {
-			return "kde"
+	linuxBackendOnce.Do(func() {
+		de := strings.ToLower(os.Getenv("XDG_CURRENT_DESKTOP") + " " + os.Getenv("DESKTOP_SESSION"))
+		hasKDE := kdeWriteBin() != "" && kdeReadBin() != ""
+		if strings.Contains(de, "kde") || strings.Contains(de, "plasma") {
+			if hasKDE {
+				linuxBackendVal = "kde"
+				return
+			}
 		}
-	}
-	if hasGnomeProxySchema() {
-		return "gnome"
-	}
-	if hasKDE {
-		return "kde"
-	}
-	return ""
+		if hasGnomeProxySchema() {
+			linuxBackendVal = "gnome"
+			return
+		}
+		if hasKDE {
+			linuxBackendVal = "kde"
+		}
+	})
+	return linuxBackendVal
 }
 
 func hasGnomeProxySchema() bool {

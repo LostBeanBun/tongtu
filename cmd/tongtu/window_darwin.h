@@ -18,7 +18,8 @@ enum {
 	TT_ACTION_SELFTEST = 1,
 	TT_ACTION_CONFIG = 2,
 	TT_ACTION_COPY = 3,
-	TT_ACTION_QUIT = 4,
+	TT_ACTION_UPDATE = 4,
+	TT_ACTION_QUIT = 5,
 };
 
 // 状态等级与 Go 侧 windowStateLevel 对齐（0 正常 / 1 降级 / 2 停止）。
@@ -31,7 +32,6 @@ enum {
 void tt_ui_init(void);
 void tt_ui_close(void);
 void tt_ui_show(void);
-void tt_ui_toggle(void);
 void tt_ui_toggle_at_status(void);
 
 // 主线程是否已接管 AppKit（托盘事件循环已启动）。未就绪时对话框退回 osascript，

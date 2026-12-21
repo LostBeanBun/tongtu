@@ -113,12 +113,33 @@ func setLogLevel(s string) bool {
 	return true
 }
 
+var (
+	logFileMu     sync.Mutex
+	activeLogFile io.Closer
+)
+
+func closeLogFile() {
+	logFileMu.Lock()
+	f := activeLogFile
+	activeLogFile = nil
+	logFileMu.Unlock()
+	if f != nil {
+		_ = f.Close()
+	}
+}
+
 func newLogger(cfg *config.Config) *slog.Logger {
 	logLevel.Set(parseLogLevel(cfg.Log.Level))
 	writers := []io.Writer{os.Stderr}
+	closeLogFile()
 	if path := cfg.LogFilePath(); path != "" {
 		if f, err := openLogFile(path); err == nil {
 			writers = append(writers, f)
+			if c, ok := f.(io.Closer); ok {
+				logFileMu.Lock()
+				activeLogFile = c
+				logFileMu.Unlock()
+			}
 		} else {
 			fmt.Fprintln(os.Stderr, "警告: 日志文件打开失败:", err)
 		}
@@ -241,7 +262,7 @@ func (w *rotatingLog) rotate() {
 func backupName(path string, i int) string { return fmt.Sprintf("%s.%d", path, i) }
 
 // Version 是发行版本号（由 VERSION 与构建参数保持一致）。
-var Version = "1.4.0"
+var Version = "1.4.1"
 
 var (
 	flagCheckUpdate bool
@@ -522,7 +543,23 @@ func probeTargets(cfg *config.Config, st *app.Status) (listen string, mitmOn boo
 	if st != nil && st.Listen != "" {
 		listen, mitmOn = st.Listen, st.MITM
 	}
-	return listen, mitmOn, cfg.MITMPatterns()
+	return app.LocalDialAddr(listen), mitmOn, cfg.MITMPatterns()
+}
+
+func reloadConfigFile(a *app.App, path string) (bool, *config.Config, error) {
+	next, err := config.LoadReadOnly(path)
+	if err != nil {
+		return false, nil, err
+	}
+	if err := next.Validate(); err != nil {
+		return false, nil, err
+	}
+	levelChanged := setLogLevel(next.Log.Level)
+	rulesChanged, err := a.ReloadRules(next)
+	if err != nil {
+		return false, nil, err
+	}
+	return rulesChanged || levelChanged, next, nil
 }
 
 func watchConfigFile(ctx context.Context, a *app.App, path string, log *slog.Logger) {
@@ -544,22 +581,16 @@ func watchConfigFile(ctx context.Context, a *app.App, path string, log *slog.Log
 			continue
 		}
 		last = st
-		next, err := config.LoadReadOnly(path)
-		if err == nil {
-			err = next.Validate()
-		}
+		changed, next, err := reloadConfigFile(a, path)
 		if err != nil {
 			if msg := err.Error(); msg != lastErr {
 				lastErr = msg
-				log.Error("配置文件有误，本次改动未生效（继续使用原来的规则）", "err", err)
+				log.Error("配置文件有误或应用失败，本次改动未生效（继续使用原来的规则）", "err", err)
 			}
 			continue
 		}
 		lastErr = ""
-		levelChanged := setLogLevel(next.Log.Level)
-		if changed, err := a.ReloadRules(next); err != nil {
-			log.Warn("重新应用配置失败（继续使用原来的规则）", "err", err)
-		} else if changed || levelChanged {
+		if changed {
 			log.Info("配置已热生效（端口与 DNS 端点仍需重启）",
 				"services", next.Services,
 				"自定义域名", len(next.ProxyPatterns()),
@@ -584,7 +615,7 @@ func runningProxyAddr() string {
 		return ""
 	}
 	if st := runningStatus(cfg); st != nil && st.Running && st.Listen != "" {
-		return st.Listen
+		return app.LocalDialAddr(st.Listen)
 	}
 	return ""
 }

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 	"tongtu/internal/app"
 	"tongtu/internal/autostart"
@@ -24,15 +25,31 @@ type Alert interface {
 	Confirm(title, msg string) bool
 }
 
-var HostAlert Alert
+var (
+	hostAlertMu sync.RWMutex
+	hostAlert   Alert
+)
+
+// SetHostAlert 设置宿主提示与确认框实现（并发安全）。
+func SetHostAlert(a Alert) {
+	hostAlertMu.Lock()
+	hostAlert = a
+	hostAlertMu.Unlock()
+}
+
+func getHostAlert() Alert {
+	hostAlertMu.RLock()
+	defer hostAlertMu.RUnlock()
+	return hostAlert
+}
 
 // Run 启动系统托盘（内部 goroutine 阻塞直至 Exit）。
-func Run(a *app.App, onQuit func(), ready func(), onWindow func() error, onShow func() error, onCheckUpdate func()) {
+func Run(a *app.App, onQuit func(), ready func(), onShow func() error, onCheckUpdate func()) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	done := make(chan struct{})
 	systray.Run(func() {
-		onReady(a, onQuit, done, onWindow, onShow, onCheckUpdate)
+		onReady(a, onQuit, done, onShow, onCheckUpdate)
 		if ready != nil {
 			ready()
 		}
@@ -55,7 +72,6 @@ type menu struct {
 	steam    *systray.MenuItem
 	github   *systray.MenuItem
 	auto     *systray.MenuItem
-	window   *systray.MenuItem
 	copyAddr *systray.MenuItem
 	openCfg  *systray.MenuItem
 	openDir  *systray.MenuItem
@@ -68,7 +84,7 @@ type pausePreset struct {
 	d    time.Duration
 }
 
-func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() error, onShow func() error, onCheckUpdate func()) {
+func onReady(a *app.App, onQuit func(), done chan struct{}, onShow func() error, onCheckUpdate func()) {
 	systray.SetTemplateIcon(icon.Template(), icon.Tray())
 	if runtime.GOOS != "darwin" {
 		systray.SetTitle("通途")
@@ -77,13 +93,9 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() erro
 
 	// Windows / macOS 使用原生快捷操作面板覆盖默认托盘菜单：
 	// 左右键点击托盘图标均立即弹出同一个操作面板，不再构建系统默认右键菜单。
-	show := onShow
-	if show == nil {
-		show = onWindow
-	}
-	if show != nil && shouldBindSecondaryTap(runtime.GOOS) {
+	if onShow != nil && shouldBindSecondaryTap(runtime.GOOS) {
 		tap := func() {
-			if err := show(); err != nil {
+			if err := onShow(); err != nil {
 				go notifyError("通途", "显示界面失败：\n"+err.Error())
 			}
 		}
@@ -136,28 +148,6 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() erro
 	systray.AddSeparator()
 	m.auto = systray.AddMenuItemCheckbox("开机自启", "登录时以当前用户身份自动启动（无需管理员）", false)
 	systray.AddSeparator()
-	if onWindow != nil {
-		label, tip := "显示/隐藏窗口", "显示或隐藏通途界面（点窗口的 × 只隐藏窗口，不会退出程序）"
-		if runtime.GOOS == "darwin" {
-			label, tip = "显示/隐藏面板", "显示或隐藏菜单栏玻璃面板（点面板外面只会收起，不会退出程序）"
-		}
-		m.window = systray.AddMenuItem(label, tip)
-		show := onWindow
-		if onShow != nil {
-			show = onShow
-		}
-		if show != nil {
-			tap := func() {
-				if err := show(); err != nil {
-					go notifyError("通途", "显示界面失败：\n"+err.Error())
-				}
-			}
-			systray.SetOnTapped(tap)
-			if shouldBindSecondaryTap(runtime.GOOS) {
-				systray.SetOnSecondaryTapped(tap)
-			}
-		}
-	}
 	m.openCfg = systray.AddMenuItem("打开配置文件", "用记事本打开 config.yaml")
 	m.openDir = systray.AddMenuItem("打开配置目录", "在资源管理器中打开数据目录")
 	m.copyAddr = systray.AddMenuItem("复制代理地址", "把本地代理地址复制到剪贴板，便于填到别的程序里")
@@ -205,7 +195,7 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() erro
 		}
 	}
 	pauseReq := make(chan time.Duration, len(m.timed))
-	go clickLoop(a, m, done, onQuit, onWindow, onCheckUpdate, syncReq, syncAll, refreshAuto, fail, pauseReq)
+	go clickLoop(a, m, done, onQuit, onCheckUpdate, syncReq, syncAll, refreshAuto, fail, pauseReq)
 	for _, p := range m.timed {
 		p := p
 		go func() {
@@ -236,13 +226,9 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onWindow func() erro
 	}()
 }
 
-func clickLoop(a *app.App, m *menu, done chan struct{}, onQuit func(), onWindow func() error,
+func clickLoop(a *app.App, m *menu, done chan struct{}, onQuit func(),
 	onCheckUpdate func(), syncReq chan struct{}, syncState, refreshAuto func(), fail func(string),
 	pauseReq <-chan time.Duration) {
-	var windowCh chan struct{}
-	if m.window != nil {
-		windowCh = m.window.ClickedCh
-	}
 	for {
 		select {
 		case <-done:
@@ -302,17 +288,14 @@ func clickLoop(a *app.App, m *menu, done chan struct{}, onQuit func(), onWindow 
 				fail("切换开机自启失败：\n" + err.Error())
 			}
 			refreshAuto()
-		case <-windowCh:
-			if err := onWindow(); err != nil {
-				fail("显示/隐藏窗口失败：\n" + err.Error())
-			}
 		case <-m.copyAddr.ClickedCh:
 			st := a.Status()
-			if !st.Running || st.Listen == "" {
+			addr := a.ProxyAddr()
+			if !st.Running || addr == "" {
 				fail("本地代理还没启动，暂时没有地址可复制")
 				continue
 			}
-			if err := clipboard.Copy("http://" + st.Listen); err != nil {
+			if err := clipboard.Copy("http://" + addr); err != nil {
 				fail("复制代理地址失败：\n" + err.Error())
 			}
 		case <-m.openCfg.ClickedCh:

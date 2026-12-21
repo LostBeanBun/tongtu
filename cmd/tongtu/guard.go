@@ -31,11 +31,17 @@ var stateActive = sysproxy.Active
 
 func guardLogPath() string { return filepath.Join(config.Dir(), "guard.log") }
 
+const guardLogMaxBytes = 1 << 20
+
 func guardLog(format string, args ...any) {
 	if err := config.EnsureDir(); err != nil {
 		return
 	}
-	f, err := os.OpenFile(guardLogPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	path := guardLogPath()
+	if fi, err := os.Stat(path); err == nil && fi.Size() >= guardLogMaxBytes {
+		_ = os.Rename(path, path+".1")
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return
 	}
@@ -270,7 +276,7 @@ func guardNeeded(a *app.App) bool {
 	if a == nil {
 		return false
 	}
-	return a.Status().SystemProxy
+	return a.SystemProxyActive()
 }
 
 func watchGuard(a *app.App, log *slog.Logger, quit <-chan struct{}) {

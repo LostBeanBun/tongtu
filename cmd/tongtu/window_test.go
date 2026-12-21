@@ -102,28 +102,26 @@ func rec(level slog.Level, msg string, attrs ...slog.Attr) slog.Record {
 func TestFormatRecordShortStaysOneLine(t *testing.T) {
 	lines := formatRecord(rec(slog.LevelInfo, "无 SNI 反代已就绪", slog.Int("domains", 6)), nil, "")
 	check(t, len(lines) == 1, "短记录应当只占一行，实际 %d 行", len(lines))
-	text := lines[0].plain()
+	text := lines[0]
 	check(t, text == "14:37:55  信息  无 SNI 反代已就绪  ·  domains=6" && !strings.Contains(text, "time=") && !strings.Contains(text, "level="), "显示排版不符：%q", text)
-	check(t, lines[0].Spans[2].Text == "信息" && lines[0].Spans[2].Style == styleMuted, "信息级别样式异常: %+v", lines[0].Spans[2])
 }
 
 func TestFormatRecordLongAttrWraps(t *testing.T) {
 	err := `listen tcp 127.0.0.1:19180: bind: Only one usage of each socket address (protocol/network address/port) is normally permitted.`
 	lines := formatRecord(rec(slog.LevelError, "接管系统代理失败（下次启动会按配置重试）", slog.String("err", err)), nil, "")
-	check(t, len(lines) == 2 && lines[0].plain() == "14:37:55  错误  接管系统代理失败（下次启动会按配置重试）" && strings.HasPrefix(lines[1].plain(), logIndent+"· err="+err[:12]), "长属性换行排版异常")
-	check(t, lines[0].Spans[2].Style == styleDanger && lines[0].Spans[2].Bold, "错误级别样式异常: %+v", lines[0].Spans[2])
+	check(t, len(lines) == 2 && lines[0] == "14:37:55  错误  接管系统代理失败（下次启动会按配置重试）" && strings.HasPrefix(lines[1], logIndent+"· err="+err[:12]), "长属性换行排版异常")
 }
 
 func TestFormatRecordSanitizesNewlines(t *testing.T) {
 	lines := formatRecord(rec(slog.LevelWarn, "第一行\n第二行\t带制表"), nil, "")
-	check(t, len(lines) == 1 && !strings.ContainsAny(lines[0].plain(), "\n\t"), "换行应被压平")
+	check(t, len(lines) == 1 && !strings.ContainsAny(lines[0], "\n\t"), "换行应被压平")
 }
 
 func TestFormatRecordGroupsAndValues(t *testing.T) {
 	r := rec(slog.LevelInfo, "混合属性", slog.Bool("on", true), slog.Duration("耗时", 1500*time.Millisecond), slog.Group("proxy", slog.Int("active", 3)))
 	var b strings.Builder
 	for _, l := range formatRecord(r, []slog.Attr{slog.String("阶段", "接管")}, "启动.") {
-		b.WriteString(l.plain())
+		b.WriteString(l)
 		b.WriteByte('\n')
 	}
 	text := b.String()
@@ -132,19 +130,18 @@ func TestFormatRecordGroupsAndValues(t *testing.T) {
 	}
 }
 
-func TestLevelWordsAndStyles(t *testing.T) {
+func TestLevelWords(t *testing.T) {
 	for _, tc := range []struct {
 		level slog.Level
 		word  string
-		style logStyle
 	}{
-		{slog.LevelDebug, "调试", styleFaint},
-		{slog.LevelInfo, "信息", styleMuted},
-		{slog.LevelWarn, "警告", styleWarn},
-		{slog.LevelError, "错误", styleDanger},
+		{slog.LevelDebug, "调试"},
+		{slog.LevelInfo, "信息"},
+		{slog.LevelWarn, "警告"},
+		{slog.LevelError, "错误"},
 	} {
-		w, st := levelMeta(tc.level)
-		check(t, w == tc.word && st == tc.style, "%v 级别或样式异常: %q %d", tc.level, w, st)
+		w := levelWord(tc.level)
+		check(t, w == tc.word, "%v 级别异常: %q", tc.level, w)
 	}
 }
 
@@ -155,14 +152,11 @@ func TestRenderSummary(t *testing.T) {
 		{Mark: markInfo, Label: "服务组", Value: "steam、github"},
 	}
 	lines := renderSummary("通途已启动", rows)
-	check(t, len(lines) == 4 && lines[0].Spans[0].Style == styleAccent && lines[0].Spans[0].Bold, "摘要标题或行数异常")
+	check(t, len(lines) == 4 && lines[0] == "通途已启动", "摘要标题或行数异常")
 	plain := renderSummaryText("通途已启动", rows)
 	for _, want := range []string{"通途已启动\n", "  ✓ 系统代理　已接管", "  ！ 无SNI反代　未生效（详见日志）", "  · 服务组　steam、github"} {
 		check(t, strings.Contains(plain, want), "摘要缺少 %q：\n%s", want, plain)
 	}
-	check(t, lines[1].Spans[1].Text == "✓" && lines[1].Spans[1].Style == styleOK, "✓ 样式异常")
-	check(t, lines[2].Spans[1].Text == "！" && lines[2].Spans[1].Style == styleWarn && lines[2].Spans[1].Bold, "！样式异常")
-	check(t, lines[3].Spans[1].Text == "·" && lines[3].Spans[1].Style == styleMuted, "· 样式异常")
 }
 
 func TestWindowHandlerRendersWindowHandler(t *testing.T) {
@@ -171,10 +165,10 @@ func TestWindowHandlerRendersWindowHandler(t *testing.T) {
 	ctx := context.Background()
 	check(t, !h.Enabled(ctx, slog.LevelInfo) && h.Enabled(ctx, slog.LevelError), "级别过滤异常")
 	_ = h.Handle(ctx, rec(slog.LevelError, "出错了"))
-	check(t, len(sink.lines) == 1 && strings.Contains(sink.lines[0].plain(), "错误  出错了"), "记录未渲染进显示层")
+	check(t, len(sink.lines) == 1 && strings.Contains(sink.lines[0], "错误  出错了"), "记录未渲染进显示层")
 	h2 := h.WithAttrs([]slog.Attr{slog.String("模块", "反代")})
 	_ = h2.Handle(ctx, rec(slog.LevelError, "又出错了"))
-	check(t, strings.Contains(sink.lines[1].plain(), "模块=反代"), "WithAttrs 属性缺失")
+	check(t, strings.Contains(sink.lines[1], "模块=反代"), "WithAttrs 属性缺失")
 }
 
 func TestLogHandlersFanout(t *testing.T) {
@@ -183,7 +177,7 @@ func TestLogHandlersFanout(t *testing.T) {
 	ctx := context.Background()
 	check(t, hs.Enabled(ctx, slog.LevelDebug), "Fanout Enabled 异常")
 	must(t, hs.Handle(ctx, rec(slog.LevelDebug, "调试信息")))
-	check(t, len(sink.lines) == 1 && sink.lines[0].Spans[2].Text == "调试", "窗口未收到调试记录")
+	check(t, len(sink.lines) == 1 && strings.Contains(sink.lines[0], "调试"), "窗口未收到调试记录")
 }
 
 func TestDisplayWidthAndSanitize(t *testing.T) {
@@ -191,23 +185,11 @@ func TestDisplayWidthAndSanitize(t *testing.T) {
 	check(t, sanitize("a\nb\r\nc\td") == "a b  c d" && sanitize("正常") == "正常", "sanitize 异常")
 }
 
-type recordingSink struct{ lines []logLine }
+type recordingSink struct{ lines []string }
 
-func (s *recordingSink) addLines(lines []logLine) { s.lines = append(s.lines, lines...) }
+func (s *recordingSink) addLines(lines []string) { s.lines = append(s.lines, lines...) }
 func (s *recordingSink) addSummary(title string, rows []summaryRow) {
 	s.lines = append(s.lines, renderSummary(title, rows)...)
-}
-func (s *recordingSink) recentText(n int) string {
-	lines := s.lines
-	if n > 0 && len(lines) > n {
-		lines = lines[len(lines)-n:]
-	}
-	var b strings.Builder
-	for _, l := range lines {
-		b.WriteString(l.plain())
-		b.WriteByte('\n')
-	}
-	return b.String()
 }
 
 type discardWriter struct{}

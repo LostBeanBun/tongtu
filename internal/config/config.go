@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// CurrentVersion 是配置文件版本：低于该版本的配置会先备份，再在**保留用户设置**的
+// CurrentVersion 是配置文件版本：低于该版本的配置会先备份，再在保留用户设置的前提下自动升级。
 const CurrentVersion = 5
 
 // LogFileOff 是 log.file 的特殊值：不写日志文件，只在控制台与窗口里输出。
@@ -131,7 +131,7 @@ func Default() *Config {
 	}
 }
 
-// Dir 返回配置与状态文件目录：
+// Dir 返回配置与状态文件目录（Windows 为 %APPDATA%\tongtu，macOS/Linux 为用户配置目录下的 tongtu）。
 func Dir() string {
 	if base := os.Getenv("APPDATA"); base != "" {
 		return filepath.Join(base, "tongtu")
@@ -152,6 +152,30 @@ func EnsureDir() error {
 	return os.MkdirAll(Dir(), 0o755)
 }
 
+// parseConfig 解析并按需迁移原始 YAML，不执行写盘与 Validate 零值补全。
+func parseConfig(path string, data []byte) (*Config, bool, error) {
+	fileCfg := &Config{}
+	if err := yaml.Unmarshal(data, fileCfg); err != nil {
+		return nil, false, fmt.Errorf("解析配置 %s 失败: %w", path, err)
+	}
+	if fileCfg.Version > CurrentVersion {
+		return nil, false, fmt.Errorf("配置 %s 的版本 %d 高于当前程序支持的 %d，请升级通途后再运行",
+			path, fileCfg.Version, CurrentVersion)
+	}
+	cfg := Default()
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, false, fmt.Errorf("解析配置 %s 失败: %w", path, err)
+	}
+	upgraded := false
+	if fileCfg.Version < CurrentVersion {
+		migrate(cfg, fileCfg.Version)
+		cfg.Version = CurrentVersion
+		cfg.UpgradedFrom = fileCfg.Version
+		upgraded = true
+	}
+	return cfg, upgraded, nil
+}
+
 // LoadReadOnly 只读加载配置文件：不自动创建缺失文件、不改写磁盘、不静默修补零值，
 // 专供「tongtu config check」与热重载检测使用。
 func LoadReadOnly(path string) (*Config, error) {
@@ -162,24 +186,8 @@ func LoadReadOnly(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	fileCfg := &Config{}
-	if err := yaml.Unmarshal(data, fileCfg); err != nil {
-		return nil, fmt.Errorf("解析配置 %s 失败: %w", path, err)
-	}
-	if fileCfg.Version > CurrentVersion {
-		return nil, fmt.Errorf("配置 %s 的版本 %d 高于当前程序支持的 %d，请升级通途后再运行",
-			path, fileCfg.Version, CurrentVersion)
-	}
-	cfg := Default()
-	if err := yaml.Unmarshal(data, cfg); err != nil {
-		return nil, fmt.Errorf("解析配置 %s 失败: %w", path, err)
-	}
-	if fileCfg.Version < CurrentVersion {
-		migrate(cfg, fileCfg.Version)
-		cfg.Version = CurrentVersion
-		cfg.UpgradedFrom = fileCfg.Version
-	}
-	return cfg, nil
+	cfg, _, err := parseConfig(path, data)
+	return cfg, err
 }
 
 // Load 加载配置。path 为空时使用默认路径；文件不存在时写入并返回默认配置。
@@ -187,44 +195,24 @@ func Load(path string) (*Config, error) {
 	if path == "" {
 		path = DefaultPath()
 	}
-	cfg := Default()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
+			cfg := Default()
 			_ = Save(path, cfg)
 			return cfg, nil
 		}
 		return nil, err
 	}
-	fileCfg := &Config{}
-	if err := yaml.Unmarshal(data, fileCfg); err != nil {
-		return nil, fmt.Errorf("解析配置 %s 失败: %w", path, err)
-	}
-	upgraded := false
-	var from int
-	if fileCfg.Version < CurrentVersion {
-		from = fileCfg.Version
-		cfg = Default()
-		if err := yaml.Unmarshal(data, cfg); err != nil {
-			return nil, fmt.Errorf("解析配置 %s 失败: %w", path, err)
-		}
-		migrate(cfg, from)
-		cfg.Version = CurrentVersion
-		cfg.UpgradedFrom = from
-		upgraded = true
-	} else if fileCfg.Version > CurrentVersion {
-		return nil, fmt.Errorf("配置 %s 的版本 %d 高于当前程序支持的 %d，请升级通途后再运行",
-			path, fileCfg.Version, CurrentVersion)
-	} else {
-		if err := yaml.Unmarshal(data, cfg); err != nil {
-			return nil, fmt.Errorf("解析配置 %s 失败: %w", path, err)
-		}
+	cfg, upgraded, err := parseConfig(path, data)
+	if err != nil {
+		return nil, err
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("配置 %s 无效: %w", path, err)
 	}
 	if upgraded {
-		bak := fmt.Sprintf("%s.v%d.bak", path, from)
+		bak := fmt.Sprintf("%s.v%d.bak", path, cfg.UpgradedFrom)
 		_ = os.WriteFile(bak, data, 0o644)
 		_ = Save(path, cfg)
 	}
@@ -272,10 +260,13 @@ func (c *Config) Validate() error {
 	if c.Listen == "" {
 		return fmt.Errorf("listen 不能为空")
 	}
+	if p := addrProblem("listen", c.Listen, false, true); p != "" {
+		return fmt.Errorf("%s", p)
+	}
 	if c.Control == "" {
 		return fmt.Errorf("control 不能为空")
 	}
-	if p := addrProblem("control", c.Control, true); p != "" {
+	if p := addrProblem("control", c.Control, true, false); p != "" {
 		return fmt.Errorf("%s", p)
 	}
 	if len(c.Services) == 0 {
@@ -284,13 +275,14 @@ func (c *Config) Validate() error {
 	if len(c.DNS.Endpoints) == 0 {
 		return fmt.Errorf("dns.endpoints 不能为空")
 	}
+	def := Default()
 	if len(c.DNS.RemoteHosts) == 0 {
-		c.DNS.RemoteHosts = Default().DNS.RemoteHosts
+		c.DNS.RemoteHosts = def.DNS.RemoteHosts
 	}
 	if len(c.DNS.StaticHosts) == 0 {
-		c.DNS.StaticHosts = Default().DNS.StaticHosts
+		c.DNS.StaticHosts = def.DNS.StaticHosts
 	} else {
-		for h, ips := range Default().DNS.StaticHosts {
+		for h, ips := range def.DNS.StaticHosts {
 			if _, ok := c.DNS.StaticHosts[h]; !ok {
 				c.DNS.StaticHosts[h] = ips
 			}
@@ -306,16 +298,16 @@ func (c *Config) Validate() error {
 		c.DNS.CacheMaxSec = c.DNS.CacheMinSec * 10
 	}
 	if strings.TrimSpace(c.Log.File) == "" {
-		c.Log.File = Default().Log.File
+		c.Log.File = def.Log.File
 	}
 	if len(c.MITM.Domains) == 0 {
-		c.MITM.Domains = Default().MITM.Domains
+		c.MITM.Domains = def.MITM.Domains
 	} else {
 		have := make(map[string]bool, len(c.MITM.Domains))
 		for _, d := range c.MITM.Domains {
 			have[strings.ToLower(strings.TrimSpace(d))] = true
 		}
-		for _, d := range Default().MITM.Domains {
+		for _, d := range def.MITM.Domains {
 			if !have[strings.ToLower(d)] {
 				c.MITM.Domains = append(c.MITM.Domains, d)
 			}
@@ -327,7 +319,7 @@ func (c *Config) Validate() error {
 	}
 	c.MITM.Domains = mitmCfgDomains
 	if c.Fragment.Size <= 0 {
-		c.Fragment.Size = Default().Fragment.Size
+		c.Fragment.Size = def.Fragment.Size
 	} else if c.Fragment.Size > 512 {
 		c.Fragment.Size = 512
 	}
@@ -362,10 +354,10 @@ func (c *Config) Check(knownServices []string) []string {
 		problems = append(problems, fmt.Sprintf(format, args...))
 	}
 
-	if p := addrProblem("listen", c.Listen, false); p != "" {
+	if p := addrProblem("listen", c.Listen, false, false); p != "" {
 		add("%s", p)
 	}
-	if p := addrProblem("control", c.Control, true); p != "" {
+	if p := addrProblem("control", c.Control, true, false); p != "" {
 		add("%s", p)
 	}
 
@@ -389,6 +381,9 @@ func (c *Config) Check(knownServices []string) []string {
 		seen[key] = true
 	}
 
+	if len(c.DNS.Endpoints) == 0 {
+		add("dns.endpoints 不能为空（至少配置一个 DoH 端点）")
+	}
 	for i, raw := range c.DNS.Endpoints {
 		u, err := url.Parse(strings.TrimSpace(raw))
 		switch {
@@ -431,7 +426,7 @@ func (c *Config) Check(knownServices []string) []string {
 	if _, err := normalizePatterns("mitm.domains", c.MITM.Domains); err != nil {
 		add("%v", err)
 	}
-	if c.Fragment.Size < 0 || c.Fragment.Size > 512 {
+	if c.Fragment.Size <= 0 || c.Fragment.Size > 512 {
 		add("fragment.size 应在 1-512 之间（当前 %d）", c.Fragment.Size)
 	}
 	if c.Fragment.IntervalMs < 0 || c.Fragment.IntervalMs > 500 {
@@ -468,7 +463,7 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func addrProblem(name, addr string, requireLoopback bool) string {
+func addrProblem(name, addr string, requireLoopback, allowZeroPort bool) string {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return fmt.Sprintf("%s %q 不是 host:port 形式: %v", name, addr, err)
@@ -476,7 +471,11 @@ func addrProblem(name, addr string, requireLoopback bool) string {
 	if port == "" {
 		return fmt.Sprintf("%s %q 缺少端口", name, addr)
 	}
-	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+	minPort := 1
+	if allowZeroPort {
+		minPort = 0
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < minPort || n > 65535 {
 		return fmt.Sprintf("%s 的端口 %q 无效（应为 1-65535）", name, port)
 	}
 	if !requireLoopback {
@@ -485,14 +484,8 @@ func addrProblem(name, addr string, requireLoopback bool) string {
 	if host == "" {
 		return fmt.Sprintf("%s 必须监听回环地址（当前缺少主机名，会暴露到局域网）", name)
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		if !ip.IsLoopback() {
-			return fmt.Sprintf("%s 必须监听回环地址（当前 %s）", name, host)
-		}
-		return ""
-	}
-	if !strings.EqualFold(host, "localhost") {
-		return fmt.Sprintf("%s 主机 %q 不是回环地址（应使用 127.0.0.1 或 ::1）", name, host)
+	if !isLoopbackHost(host) {
+		return fmt.Sprintf("%s 必须监听回环地址（当前 %s）", name, host)
 	}
 	return ""
 }
@@ -512,32 +505,6 @@ func (c *Config) MITMPatterns() []string {
 	out = append(out, c.MITM.Domains...)
 	out = append(out, c.Custom.MITMDomains...)
 	return dedupePatterns(out)
-}
-
-// NormalizePattern 规范化用户输入的一个域名，供界面「添加自定义站点」使用。
-func NormalizePattern(raw string) (string, error) {
-	p := strings.TrimSpace(raw)
-	if p == "" {
-		return "", fmt.Errorf("请输入域名，例如 my.site.com")
-	}
-	if i := strings.Index(p, "://"); i >= 0 {
-		p = p[i+3:]
-	}
-	if i := strings.IndexAny(p, "/?#"); i >= 0 {
-		p = p[:i]
-	}
-	if host, _, err := net.SplitHostPort(p); err == nil {
-		p = host
-	}
-	p = strings.TrimSuffix(p, ".")
-	out, err := normalizePatterns("自定义站点", []string{p})
-	if err != nil {
-		return "", err
-	}
-	if len(out) == 0 {
-		return "", fmt.Errorf("请输入域名，例如 my.site.com")
-	}
-	return out[0], nil
 }
 
 func normalizePatterns(section string, in []string) ([]string, error) {

@@ -86,9 +86,9 @@ type logWindow struct {
 	once                   sync.Once
 	ready                  chan struct{}
 	mu                     sync.Mutex
-	lines                  []logLine
+	lines                  []string
 	lineBytes              int
-	pendingLines           []logLine
+	pendingLines           []string
 	pendingFull            bool
 	logPosted              bool
 	status                 windowStatus
@@ -113,7 +113,6 @@ func logDisplay() logSink                { return lw }
 func showLogWindow() error               { return lw.show() }
 func trayLeftClick() error               { return toggleFlyout() }
 func prepareLogWindow() error            { _ = prepareFlyout(); return lw.ensure() }
-func toggleLogWindow() error             { return lw.toggle() }
 func setWindowStatus(st windowStatus)    { lw.setStatus(st); setFlyoutStatus(st) }
 func scaleDPI(v int32, dpi uint32) int32 { return v * int32(dpi) / 96 }
 func utf16Ptr(s string) *uint16          { p, _ := windows.UTF16PtrFromString(s); return p }
@@ -167,65 +166,40 @@ func windowDPI(hwnd windows.Handle) uint32 {
 	return 96
 }
 
-func (w *logWindow) Write(p []byte) (int, error) {
-	var lines []logLine
-	for _, s := range strings.Split(strings.TrimSuffix(strings.ReplaceAll(string(p), "\r\n", "\n"), "\n"), "\n") {
-		lines = append(lines, logLine{Spans: []logSpan{{Style: styleText, Text: s}}})
-	}
-	w.addLines(lines)
-	return len(p), nil
-}
-
 func (w *logWindow) addSummary(title string, rows []summaryRow) {
 	if lines := renderSummary(title, rows); len(lines) > 0 {
-		w.addLines(append([]logLine{{}}, lines...))
+		w.addLines(append([]string{""}, lines...))
 	}
 }
 
-func (w *logWindow) recentText(n int) string {
-	w.mu.Lock()
-	lines := append([]logLine(nil), w.lines...)
-	w.mu.Unlock()
-	return formatRecentLines(lines, n)
-}
-
-func formatRecentLines(lines []logLine, n int) string {
+func formatRecentLines(lines []string, n int) string {
 	if n > 0 && len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
 	var b strings.Builder
 	for _, l := range lines {
-		b.WriteString(l.plain())
+		b.WriteString(l)
 		b.WriteByte('\n')
 	}
 	return b.String()
 }
 
-// size 返回这一行占用的近似字节数（含换行），用于界面的行数 / 体积上限。
-func (l logLine) size() int {
-	n := 2
-	for _, s := range l.Spans {
-		n += len(s.Text)
-	}
-	return n
-}
-
-func (w *logWindow) addLines(lines []logLine) {
+func (w *logWindow) addLines(lines []string) {
 	if len(lines) == 0 {
 		return
 	}
 	w.mu.Lock()
 	for _, l := range lines {
 		w.lines = append(w.lines, l)
-		w.lineBytes += l.size()
+		w.lineBytes += len(l) + 2
 	}
 	cut := 0
 	for w.lineBytes > windowMaxBytes && cut < len(w.lines) {
-		w.lineBytes -= w.lines[cut].size()
+		w.lineBytes -= len(w.lines[cut]) + 2
 		cut++
 	}
 	if cut > 0 {
-		w.lines = append([]logLine(nil), w.lines[cut:]...)
+		w.lines = append([]string(nil), w.lines[cut:]...)
 		w.pendingFull = true
 		w.pendingLines = nil
 	} else if !w.pendingFull {
@@ -265,7 +239,7 @@ func (w *logWindow) flushPendingLogs() {
 	}
 	var b strings.Builder
 	for _, l := range pending {
-		b.WriteString(l.plain())
+		b.WriteString(l)
 		b.WriteString("\r\n")
 	}
 	n, _, _ := procSendMessageW.Call(uintptr(edit), emGetTextLen, 0, 0)
@@ -279,7 +253,7 @@ func (w *logWindow) flushPendingLogs() {
 func (w *logWindow) renderAll() {
 	w.mu.Lock()
 	edit := w.edit
-	lines := append([]logLine(nil), w.lines...)
+	lines := append([]string(nil), w.lines...)
 	w.mu.Unlock()
 	if edit == 0 {
 		return
@@ -406,19 +380,6 @@ func (w *logWindow) show() error {
 	}
 	u32("SetForegroundWindow").Call(uintptr(h))
 	return nil
-}
-
-func (w *logWindow) toggle() error {
-	w.mu.Lock()
-	h := w.hwnd
-	w.mu.Unlock()
-	if h != 0 {
-		if r, _, _ := u32("IsWindowVisible").Call(uintptr(h)); r != 0 {
-			procShowWindow.Call(uintptr(h), swHide)
-			return nil
-		}
-	}
-	return w.show()
 }
 
 func (w *logWindow) loop() {
@@ -758,6 +719,7 @@ func (w *logWindow) handleCommand(id int) {
 				ok, err := act.EnsureCert()
 				if err != nil {
 					slog.Warn("安装根证书失败", "err", err)
+					messageBox("通途 Tongtu — 安装根证书失败", err.Error(), mbOK|mbIconError)
 				}
 				if err != nil || !ok {
 					return
@@ -765,7 +727,9 @@ func (w *logWindow) handleCommand(id int) {
 			}
 			if err := act.ToggleMode(mode, on); err != nil {
 				slog.Warn("界面操作失败", "action", mode, "err", err)
-			} else if act.Refresh != nil {
+				messageBox("通途 Tongtu — 操作失败", err.Error(), mbOK|mbIconError)
+			}
+			if act.Refresh != nil {
 				act.Refresh()
 			}
 		}()
@@ -809,12 +773,17 @@ func (w *logWindow) handleCommand(id int) {
 				w.mu.Unlock()
 				setBtnEnabled(btn, true)
 			}()
+			var err error
 			if paused && act.Resume != nil {
-				_ = act.Resume()
+				err = act.Resume()
 			} else if act.PauseFor != nil {
-				_ = act.PauseFor(0)
+				err = act.PauseFor(0)
 			} else if act.StopAll != nil {
-				_ = act.StopAll()
+				err = act.StopAll()
+			}
+			if err != nil {
+				slog.Warn("界面操作失败", "action", "暂停/恢复", "err", err)
+				messageBox("通途 Tongtu — 操作失败", err.Error(), mbOK|mbIconError)
 			}
 			if act.Refresh != nil {
 				act.Refresh()
@@ -894,6 +863,7 @@ func wndProc(hwnd windows.Handle, msg uint32, wparam uintptr, lparam unsafe.Poin
 		g32("SetBkColor").Call(wparam, uintptr(bg))
 		return bgB
 	case wmThemeChanged:
+		invalidateAccentCache()
 		lw.applyTheme(systemThemeDark())
 		enableDarkMenus()
 		return 0

@@ -13,9 +13,9 @@ func logDisplay() logSink { return nil }
 
 var errNoLogWindow = errors.New("当前平台没有独立窗口")
 
-func showLogWindow() error         { return errNoLogWindow }
-func trayLeftClick() error         { return errNoLogWindow }
-func prepareLogWindow() error      { return errNoLogWindow }
-func toggleLogWindow() error       { return errNoLogWindow }
-func setWindowStatus(windowStatus) {}
-func closeUIWindows()              {}
+func showLogWindow() error                      { return errNoLogWindow }
+func trayLeftClick() error                      { return errNoLogWindow }
+func prepareLogWindow() error                   { return errNoLogWindow }
+func setWindowStatus(windowStatus)              {}
+func setWindowActionsHook(func() windowActions) {}
+func closeUIWindows()                           {}

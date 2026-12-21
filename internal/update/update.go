@@ -35,9 +35,10 @@ type Result struct {
 // Checker 查询某个 GitHub 仓库的最新 Release。
 // 做成结构体而不是全局客户端：测试可以指向 httptest 服务器，不必联网。
 type Checker struct {
-	BaseURL string       // 例如 https://api.github.com；测试指向本地服务器
-	Repo    string       // owner/name
-	Client  *http.Client // 为 nil 时用带 10 秒超时的默认客户端
+	BaseURL   string       // 例如 https://api.github.com；测试指向本地服务器
+	Repo      string       // owner/name
+	Client    *http.Client // 为 nil 时用带 10 秒超时的默认客户端
+	ownClient bool         // 内部临时创建的代理客户端，Check 返回后释放空闲连接
 }
 
 // Default 返回官方仓库的检查器。
@@ -64,6 +65,7 @@ func WithProxy(proxyAddr string) Checker {
 		Timeout:   10 * time.Second,
 		Transport: &http.Transport{Proxy: http.ProxyURL(u)},
 	}
+	c.ownClient = true
 	return c
 }
 
@@ -84,8 +86,13 @@ func (c Checker) Check(ctx context.Context, current string) (Result, error) {
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	client := c.Client
+	ownClient := c.ownClient
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
+		ownClient = true
+	}
+	if ownClient {
+		defer client.CloseIdleConnections()
 	}
 	resp, err := client.Do(req)
 	if err != nil {

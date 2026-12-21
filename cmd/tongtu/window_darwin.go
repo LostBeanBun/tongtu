@@ -15,13 +15,9 @@ package main
 import "C"
 
 import (
-	"context"
-	"log/slog"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 	"unsafe"
 )
 
@@ -38,7 +34,8 @@ const (
 	ttActionSelfTest = 1
 	ttActionConfig   = 2
 	ttActionCopy     = 3
-	ttActionQuit     = 4
+	ttActionUpdate   = 4
+	ttActionQuit     = 5
 )
 
 var (
@@ -50,6 +47,7 @@ var (
 	_ = [1]struct{}{}[C.TT_ACTION_SELFTEST-ttActionSelfTest]
 	_ = [1]struct{}{}[C.TT_ACTION_CONFIG-ttActionConfig]
 	_ = [1]struct{}{}[C.TT_ACTION_COPY-ttActionCopy]
+	_ = [1]struct{}{}[C.TT_ACTION_UPDATE-ttActionUpdate]
 	_ = [1]struct{}{}[C.TT_ACTION_QUIT-ttActionQuit]
 )
 
@@ -64,8 +62,23 @@ type logWindow struct {
 
 var lw = &logWindow{}
 
+func (w *logWindow) panel() panelHooks {
+	return panelHooks{
+		busy:       &w.busy,
+		selfTest:   &w.selfTest,
+		alert:      messageBox,
+		beforeSync: w.resetStatusCache,
+	}
+}
+
+func (w *logWindow) resetStatusCache() {
+	w.mu.Lock()
+	w.lastKey = ""
+	w.mu.Unlock()
+}
+
 // logDisplay 返回 nil：macOS 面板是控制中心，不承载日志滚动区。
-// 日志仍照常写到文件 / 控制台，托盘菜单能打开数据目录。
+// 日志仍照常写到文件 / 控制台。
 func logDisplay() logSink { return nil }
 
 func prepareLogWindow() error {
@@ -82,12 +95,7 @@ func showLogWindow() error {
 	return nil
 }
 
-func toggleLogWindow() error {
-	C.tt_ui_toggle()
-	return nil
-}
-
-// trayLeftClick 是菜单栏图标左键的语义：macOS 上像控制中心一样开/关面板，
+// trayLeftClick 是菜单栏图标点击的语义：macOS 上像控制中心一样开/关面板，
 // 并把面板对齐到图标正下方（见 tt_ui_toggle_at_status）。
 func trayLeftClick() error {
 	C.tt_ui_toggle_at_status()
@@ -124,7 +132,7 @@ func tongtuUIMaster(on C.int) {
 }
 
 func darwinDispatchMaster(pause bool) {
-	go darwinSetPaused(pause)
+	go lw.panel().runMaster(currentWindowActions(), pause)
 }
 
 //export tongtuUIToggle
@@ -150,7 +158,7 @@ func darwinDispatchToggle(toggle int, on bool) {
 	default:
 		return
 	}
-	go darwinToggle(id, on)
+	go lw.panel().runToggle(currentWindowActions(), id, on)
 }
 
 //export tongtuUIAction
@@ -159,141 +167,23 @@ func tongtuUIAction(action C.int) {
 }
 
 func darwinDispatchAction(action int) {
+	act := currentWindowActions()
 	switch action {
 	case ttActionSelfTest:
-		go darwinSelfTest()
+		go lw.panel().runSelfTest(act)
 	case ttActionConfig:
-		go darwinOpenConfig()
+		go runOpenConfig(act, messageBox)
 	case ttActionCopy:
-		go darwinCopyAddr()
+		go runCopyAddr(act, messageBox)
+	case ttActionUpdate:
+		if act.CheckUpdate != nil {
+			go act.CheckUpdate()
+		}
 	case ttActionQuit:
-		if act := currentWindowActions(); act.Quit != nil {
+		if act.Quit != nil {
 			act.Quit()
 		}
 	}
-}
-
-func darwinSetPaused(pause bool) {
-	act := currentWindowActions()
-	if !lw.busy.CompareAndSwap(false, true) {
-		lw.resetStatusCache()
-		if act.Refresh != nil {
-			act.Refresh()
-		}
-		return
-	}
-	defer lw.busy.Store(false)
-	var err error
-	if pause {
-		if act.StopAll != nil {
-			err = act.StopAll()
-		}
-	} else if act.Resume != nil {
-		err = act.Resume()
-	}
-	if err != nil {
-		slog.Warn("界面操作失败", "action", "暂停/恢复", "err", err)
-		messageBox("通途 Tongtu — 操作失败", err.Error(), mbOK|mbIconError)
-	}
-	lw.resetStatusCache()
-	if act.Refresh != nil {
-		act.Refresh()
-	}
-}
-
-func (w *logWindow) resetStatusCache() {
-	w.mu.Lock()
-	w.lastKey = ""
-	w.mu.Unlock()
-}
-
-func darwinToggle(id string, on bool) {
-	act := currentWindowActions()
-	if !lw.busy.CompareAndSwap(false, true) {
-		lw.resetStatusCache()
-		if act.Refresh != nil {
-			act.Refresh()
-		}
-		return
-	}
-	defer lw.busy.Store(false)
-
-	var err error
-	switch id {
-	case uiIDSys, uiIDMITM:
-		if act.ToggleMode == nil {
-			return
-		}
-		// 打开无 SNI 反代前先确保根证书就绪；用户取消安装就保持开关原样。
-		// 装证书的询问与安装流程由托盘提供的 EnsureCert 统一处理（macOS 上是原生 NSAlert）。
-		if on && id == uiIDMITM && act.EnsureCert != nil {
-			ok, err := act.EnsureCert()
-			if err != nil {
-				slog.Warn("安装根证书失败", "err", err)
-				messageBox("通途 Tongtu — 安装根证书失败", err.Error(), mbOK|mbIconError)
-			}
-			if err != nil || !ok {
-				if act.Refresh != nil {
-					act.Refresh()
-				}
-				return
-			}
-		}
-		err = act.ToggleMode(id, on)
-	case "steam", "github":
-		if act.ToggleService != nil {
-			err = act.ToggleService(id, on)
-		}
-	case "autostart":
-		if act.SetAutostart != nil {
-			err = act.SetAutostart(on)
-		}
-	}
-	if err != nil {
-		slog.Warn("界面操作失败", "action", id, "err", err)
-		messageBox("通途 Tongtu — 操作失败", err.Error(), mbOK|mbIconError)
-	}
-	lw.resetStatusCache()
-	if act.Refresh != nil {
-		act.Refresh()
-	}
-}
-
-func darwinSelfTest() {
-	act := currentWindowActions()
-	if act.SelfTest == nil || !lw.selfTest.CompareAndSwap(false, true) {
-		return
-	}
-	defer lw.selfTest.Store(false)
-	ctx, cancel := context.WithTimeout(context.Background(), selfCheckTimeout+15*time.Second)
-	defer cancel()
-	rows := act.SelfTest(ctx)
-	if len(rows) == 0 {
-		return
-	}
-	messageBox("通途 Tongtu — 自检结果", strings.TrimSpace(renderSummaryText("", selfCheckRows(rows))),
-		mbOK|mbIconInformation)
-}
-
-func darwinOpenConfig() {
-	act := currentWindowActions()
-	if act.OpenConfig == nil {
-		return
-	}
-	if err := act.OpenConfig(); err != nil {
-		messageBox("通途 Tongtu — 打开配置文件失败", err.Error(), mbOK|mbIconError)
-	}
-}
-
-func darwinCopyAddr() {
-	act := currentWindowActions()
-	if act.CopyAddr == nil {
-		return
-	}
-	if err := act.CopyAddr(); err != nil {
-		messageBox("通途 Tongtu — 复制代理地址", err.Error(), mbOK|mbIconError)
-	}
-	// 成功就安静地收起面板：剪贴板是系统级反馈，不必再弹一个对话框挡路。
 }
 
 func cBool(b bool) C.int {

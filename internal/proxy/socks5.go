@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -70,19 +71,19 @@ func (l *mixedListener) acceptLoop() {
 }
 
 func (l *mixedListener) dispatch(conn net.Conn) {
-	br := bufio.NewReaderSize(conn, 4096)
+	var first [1]byte
 	_ = conn.SetReadDeadline(time.Now().Add(15 * time.Second))
-	b, err := br.Peek(1)
+	_, err := io.ReadFull(conn, first[:])
 	_ = conn.SetReadDeadline(time.Time{})
 	if err != nil {
 		_ = conn.Close()
 		return
 	}
-	if b[0] == socks5Version {
-		l.proxy.handleSOCKS5(conn, br, l.Listener.Addr())
+	wrapped := &firstByteConn{Conn: conn, first: first[0]}
+	if first[0] == socks5Version {
+		l.proxy.handleSOCKS5(wrapped, l.Listener.Addr())
 		return
 	}
-	wrapped := &peekedConn{Conn: conn, r: br}
 	select {
 	case l.httpCh <- wrapped:
 	case <-l.closed:
@@ -107,19 +108,60 @@ func (l *mixedListener) closeSignal() {
 
 func (l *mixedListener) Close() error {
 	l.closeSignal()
-	return l.Listener.Close()
+	err := l.Listener.Close()
+	for {
+		select {
+		case c := <-l.httpCh:
+			_ = c.Close()
+		default:
+			return err
+		}
+	}
 }
 
-type peekedConn struct {
+// firstByteConn 只在栈上保存嗅探过的首字节，首字节读出后直接透传底层 net.Conn，
+// 避免每条 HTTP/HTTPS/MITM 连接常驻一个 4KB bufio.Reader。
+type firstByteConn struct {
 	net.Conn
-	r *bufio.Reader
+	first byte
+	read  bool
 }
 
-func (c *peekedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+func (c *firstByteConn) Read(p []byte) (int, error) {
+	if !c.read {
+		if len(p) == 0 {
+			return 0, nil
+		}
+		p[0] = c.first
+		c.read = true
+		return 1, nil
+	}
+	return c.Conn.Read(p)
+}
 
-func (c *peekedConn) CloseWrite() error { return closeWrite(c.Conn) }
+func (c *firstByteConn) CloseWrite() error { return closeWrite(c.Conn) }
 
-func (p *Proxy) handleSOCKS5(client net.Conn, br *bufio.Reader, localAddr net.Addr) {
+// drainBuffered 若 bufio.Reader 仍有已读入但未消费的字节，拷出少量残余字节与底层 conn 拼接，
+// 读完后立刻释放 bufio.Reader 缓冲，不再把它永久留在数据通路里。
+func drainBuffered(br *bufio.Reader, conn net.Conn) io.Reader {
+	if br == nil {
+		return conn
+	}
+	n := br.Buffered()
+	if n <= 0 {
+		return conn
+	}
+	peeked, err := br.Peek(n)
+	if err != nil || len(peeked) == 0 {
+		return conn
+	}
+	buf := make([]byte, len(peeked))
+	copy(buf, peeked)
+	return io.MultiReader(bytes.NewReader(buf), conn)
+}
+
+func (p *Proxy) handleSOCKS5(client net.Conn, localAddr net.Addr) {
+	br := bufio.NewReaderSize(client, 512)
 	_ = client.SetDeadline(time.Now().Add(15 * time.Second))
 	target, err := socks5Handshake(client, br)
 	if err != nil {
@@ -157,11 +199,7 @@ func (p *Proxy) handleSOCKS5(client net.Conn, br *bufio.Reader, localAddr net.Ad
 		return
 	}
 
-	var clientReader io.Reader = client
-	if br.Buffered() > 0 {
-		clientReader = io.MultiReader(br, client)
-	}
-	p.startTunnelRelay(client, clientReader, up, target, hs)
+	p.startTunnelRelay(client, drainBuffered(br, client), up, target, hs)
 }
 
 func socks5Handshake(conn net.Conn, br *bufio.Reader) (string, error) {

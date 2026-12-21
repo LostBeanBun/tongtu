@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"tongtu/internal/app"
 	"tongtu/internal/control"
 	"tongtu/internal/rules"
 )
@@ -124,6 +125,7 @@ var pacCmd = &cobra.Command{
 		if st != nil && st.Listen != "" {
 			listen = st.Listen
 		}
+		listen = app.LocalDialAddr(listen)
 		if !flagPACPrint {
 			fmt.Printf("http://%s/proxy.pac\n", listen)
 			if st == nil {

@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"tongtu/internal/rules"
 	"unicode/utf8"
 )
 
@@ -98,14 +99,14 @@ func TestRowDescribeDNSFailure(t *testing.T) {
 }
 
 func TestMitmMark(t *testing.T) {
-	pats := []string{"*.steamcommunity.com", "github.com"}
-	if got := mitmMark(false, pats, "github.com"); got != "未启用" {
+	m := rules.NewMatcher([]string{"*.steamcommunity.com", "github.com"})
+	if got := mitmMark(false, m, "github.com"); got != "未启用" {
 		t.Errorf("未启用反代时应显示未启用，实际 %q", got)
 	}
-	if got := mitmMark(true, pats, "store.steamcommunity.com"); got != "✓" {
+	if got := mitmMark(true, m, "store.steamcommunity.com"); got != "✓" {
 		t.Errorf("命中通配应显示 ✓，实际 %q", got)
 	}
-	if got := mitmMark(true, pats, "store.steampowered.com"); got != "–" {
+	if got := mitmMark(true, m, "store.steampowered.com"); got != "–" {
 		t.Errorf("未命中应显示 –，实际 %q", got)
 	}
 }

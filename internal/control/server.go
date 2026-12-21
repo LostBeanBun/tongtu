@@ -35,7 +35,6 @@ type Server struct {
 	addr       string
 	api        API
 	log        *slog.Logger
-	ln         net.Listener
 	srv        *http.Server
 	OnShutdown func()
 	OnReload   func() (bool, error)
@@ -58,7 +57,6 @@ func (s *Server) Start() error {
 	if err != nil {
 		return fmt.Errorf("控制端口 %s 不可用（可能已有实例在运行）: %w", s.addr, err)
 	}
-	s.ln = ln
 	mux := http.NewServeMux()
 	mux.HandleFunc("/status", allowMethod(http.MethodGet, s.handleStatus))
 	mux.HandleFunc("/mode", allowMethod(http.MethodPost, s.handleMode))
@@ -174,9 +172,7 @@ func (s *Server) handleMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.api.SetMode(sys); err != nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusConflict)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		writeJSONError(w, http.StatusConflict, err)
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "status": s.api.Status()})
@@ -200,9 +196,7 @@ func (s *Server) handlePause(w http.ResponseWriter, r *http.Request) {
 		dur = d
 	}
 	if err := pauser.PauseFor(dur); err != nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "status": s.api.Status()})
@@ -217,9 +211,7 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := resumer.Resume(); err != nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		writeJSONError(w, http.StatusInternalServerError, err)
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "status": s.api.Status()})
@@ -232,9 +224,7 @@ func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 	}
 	changed, err := s.OnReload()
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+		writeJSONError(w, http.StatusBadRequest, err)
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "changed": changed, "status": s.api.Status()})
@@ -263,6 +253,12 @@ func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, err error) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
 }
 
 func parseBool(s string) (bool, bool) {

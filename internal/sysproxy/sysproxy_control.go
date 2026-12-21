@@ -219,19 +219,21 @@ func retargetPlan(st *stateFile, live *Values, addr string) (*Values, bool) {
 	return &next, true
 }
 
+func isLoopbackHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "localhost", "::1":
+		return true
+	default:
+		ip := net.ParseIP(host)
+		return ip != nil && ip.IsLoopback()
+	}
+}
+
 // addrListening 判断本机代理地址是否仍在监听（只接受回环地址）。
 func addrListening(addr string) bool {
 	host, port, err := net.SplitHostPort(addr)
-	if err != nil || port == "" {
+	if err != nil || port == "" || !isLoopbackHost(host) {
 		return false
-	}
-	switch strings.ToLower(host) {
-	case "localhost", "::1":
-	default:
-		ip := net.ParseIP(host)
-		if ip == nil || !ip.IsLoopback() {
-			return false
-		}
 	}
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 300*time.Millisecond)
 	if err != nil {
@@ -239,4 +241,20 @@ func addrListening(addr string) bool {
 	}
 	_ = conn.Close()
 	return true
+}
+
+// deadLocalProxy 判断当前系统代理是否指向一个已无人监听的本机回环地址。
+func deadLocalProxy(v *Values) bool {
+	if v == nil || v.ProxyEnable == nil || *v.ProxyEnable != 1 || v.ProxyServer == nil {
+		return false
+	}
+	addr := strings.TrimSpace(*v.ProxyServer)
+	if addr == "" || strings.ContainsAny(addr, ";=") {
+		return false
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" || !isLoopbackHost(host) {
+		return false
+	}
+	return !addrListening(net.JoinHostPort(host, port))
 }

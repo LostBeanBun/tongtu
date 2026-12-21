@@ -179,17 +179,17 @@ func New(cfg Config, log *slog.Logger) *Resolver {
 }
 
 func (r *Resolver) mergeRemote(host string, out []net.IP) []net.IP {
-	var extra []net.IP
-	extra = append(extra, r.static[host]...)
+	st := r.static[host]
+	var rem []net.IP
 	if r.remote != nil {
-		extra = append(extra, r.remote.ips(host)...)
+		rem = r.remote.ips(host)
 	}
-	if len(extra) == 0 {
+	if len(st) == 0 && len(rem) == 0 {
 		return out
 	}
-	seen := make(map[string]bool, len(extra)+len(out))
-	merged := make([]net.IP, 0, len(extra)+len(out))
-	for _, list := range [][]net.IP{extra, out} {
+	seen := make(map[string]bool, len(st)+len(rem)+len(out))
+	merged := make([]net.IP, 0, len(st)+len(rem)+len(out))
+	for _, list := range [3][]net.IP{st, rem, out} {
 		for _, ip := range list {
 			k := ip.String()
 			if seen[k] {
@@ -335,34 +335,6 @@ func cloneIPs(ips []net.IP) []net.IP {
 	}
 	out := make([]net.IP, len(ips))
 	copy(out, ips)
-	return out
-}
-
-// LookupPublic 与 Lookup 相同，但只保留公网 IPv4（供预热直连与批量解析使用）。
-func (r *Resolver) LookupPublic(ctx context.Context, host string) ([]net.IP, error) {
-	ips, err := r.Lookup(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	out := publicV4(ips)
-	if len(out) == 0 {
-		return nil, fmt.Errorf("%s 未解析到公网 IPv4 地址", host)
-	}
-	return out, nil
-}
-
-func publicV4(ips []net.IP) []net.IP {
-	out := make([]net.IP, 0, len(ips))
-	for _, ip := range ips {
-		v4 := ip.To4()
-		if v4 == nil {
-			continue
-		}
-		if ip.IsPrivate() || ip.IsLoopback() || ip.IsUnspecified() {
-			continue
-		}
-		out = append(out, v4)
-	}
 	return out
 }
 
@@ -517,43 +489,16 @@ loop:
 		}
 		return nil, canceled
 	}
-	ttl := minTTL
-	if ttl < r.cfg.CacheMin {
-		ttl = r.cfg.CacheMin
-	} else if ttl > r.cfg.CacheMax {
-		ttl = r.cfg.CacheMax
+	if !canceled {
+		ttl := minTTL
+		if ttl < r.cfg.CacheMin {
+			ttl = r.cfg.CacheMin
+		} else if ttl > r.cfg.CacheMax {
+			ttl = r.cfg.CacheMax
+		}
+		r.storeGen(gen, host, out, ttl)
 	}
-	r.storeGen(gen, host, out, ttl)
 	return out, canceled
-}
-
-// ResolveSet 并发解析一组主机名，返回 host -> 公网 IP 列表（解析失败的键不出现）。
-func (r *Resolver) ResolveSet(ctx context.Context, hosts []string, workers int) map[string][]net.IP {
-	if workers <= 0 {
-		workers = 8
-	}
-	out := make(map[string][]net.IP, len(hosts))
-	var mu sync.Mutex
-	sem := make(chan struct{}, workers)
-	var wg sync.WaitGroup
-	for _, h := range hosts {
-		wg.Add(1)
-		go func(h string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			ips, err := r.LookupPublic(ctx, h)
-			if err != nil || len(ips) == 0 {
-				r.log.Warn("解析失败", "host", h, "err", err)
-				return
-			}
-			mu.Lock()
-			out[h] = ips
-			mu.Unlock()
-		}(h)
-	}
-	wg.Wait()
-	return out
 }
 
 // Health 返回各 DoH 端点健康状态（按当前轮询顺序）。
@@ -646,6 +591,7 @@ func (r *Resolver) query(ctx context.Context, endpoint, host, qtype string, gen 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		return nil, 0, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
@@ -763,14 +709,22 @@ func (r *Resolver) trimCacheLocked(now time.Time) {
 }
 
 func (r *Resolver) negativeFromCache(host string) (error, bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	now := time.Now()
+	r.mu.RLock()
 	e, ok := r.neg[host]
-	if !ok || !e.exp.After(time.Now()) {
-		delete(r.neg, host)
+	r.mu.RUnlock()
+	if !ok {
 		return nil, false
 	}
-	return e.err, true
+	if e.exp.After(now) {
+		return e.err, true
+	}
+	r.mu.Lock()
+	if cur, exists := r.neg[host]; exists && !cur.exp.After(time.Now()) {
+		delete(r.neg, host)
+	}
+	r.mu.Unlock()
+	return nil, false
 }
 
 func (r *Resolver) storeNegative(host string, err error) {
@@ -854,8 +808,8 @@ func (r *Resolver) recordLatencyGen(gen uint64, endpoint string, d time.Duration
 const breakerCooldown = 90 * time.Second
 
 func (r *Resolver) unionOrder() []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	all := append([]string(nil), r.order...)
 	now := time.Now()
 	healthy := make([]string, 0, len(all))
@@ -902,7 +856,7 @@ type remoteHosts struct {
 	ttl      time.Duration
 	client   *http.Client
 	log      *slog.Logger
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	entries  map[string][]net.IP
 	fetched  time.Time
 	fetching bool
@@ -917,19 +871,24 @@ func newRemoteHosts(urls []string, ttl time.Duration, client *http.Client, log *
 }
 
 func (rh *remoteHosts) ips(host string) []net.IP {
-	rh.mu.Lock()
-	defer rh.mu.Unlock()
-	if len(rh.urls) > 0 && !rh.fetching && (rh.fetched.IsZero() || time.Since(rh.fetched) > rh.ttl) {
-		rh.fetching = true
-		gen := rh.gen
-		go rh.refresh(gen)
-	}
+	rh.mu.RLock()
+	needRefresh := len(rh.urls) > 0 && !rh.fetching && (rh.fetched.IsZero() || time.Since(rh.fetched) > rh.ttl)
 	out := rh.entries[host]
-	if len(out) == 0 {
-		return nil
+	var cp []net.IP
+	if len(out) > 0 {
+		cp = make([]net.IP, len(out))
+		copy(cp, out)
 	}
-	cp := make([]net.IP, len(out))
-	copy(cp, out)
+	rh.mu.RUnlock()
+	if needRefresh {
+		rh.mu.Lock()
+		if len(rh.urls) > 0 && !rh.fetching && (rh.fetched.IsZero() || time.Since(rh.fetched) > rh.ttl) {
+			rh.fetching = true
+			gen := rh.gen
+			go rh.refresh(gen)
+		}
+		rh.mu.Unlock()
+	}
 	return cp
 }
 
