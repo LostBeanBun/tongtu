@@ -476,6 +476,22 @@ func TestCountingTransportPreservesNoBody(t *testing.T) {
 	}
 }
 
+func TestSnapshotSummaryOmitsHosts(t *testing.T) {
+	p := NewWithLookup(mustRules(t), failLookup(t, "unused"), discardLog())
+	p.c.requests.Add(3)
+	p.c.bytesIn.Add(128)
+	p.hosts.get("example.com:443").bytesIn.Add(64)
+
+	summary := p.SnapshotSummary()
+	if summary.Requests != 3 || summary.BytesIn != 128 || len(summary.Hosts) != 0 {
+		t.Fatalf("轻量快照异常: %+v", summary)
+	}
+	full := p.Snapshot()
+	if len(full.Hosts) != 1 || full.Hosts[0].Host != "example.com" || full.Hosts[0].BytesIn != 64 {
+		t.Fatalf("完整快照应保留主机明细: %+v", full.Hosts)
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

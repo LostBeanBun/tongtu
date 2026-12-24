@@ -187,15 +187,12 @@ func (r *Resolver) mergeRemote(host string, out []net.IP) []net.IP {
 	if len(st) == 0 && len(rem) == 0 {
 		return out
 	}
-	seen := make(map[string]bool, len(st)+len(rem)+len(out))
 	merged := make([]net.IP, 0, len(st)+len(rem)+len(out))
 	for _, list := range [3][]net.IP{st, rem, out} {
 		for _, ip := range list {
-			k := ip.String()
-			if seen[k] {
+			if hasIP(merged, ip) {
 				continue
 			}
-			seen[k] = true
 			merged = append(merged, ip)
 		}
 	}
@@ -402,7 +399,6 @@ func (r *Resolver) lookupAllUncached(ctx context.Context, host string) ([]net.IP
 			resCh <- result{ep: ep, ips: ips, ttl: ttl, err: err}
 		}(ep)
 	}
-	seen := make(map[string]bool, len(order))
 	var out []net.IP
 	var minTTL time.Duration
 	hadTransportErr := false
@@ -437,11 +433,9 @@ func (r *Resolver) lookupAllUncached(ctx context.Context, host string) ([]net.IP
 			return
 		}
 		for _, ip := range res.ips {
-			key := ip.String()
-			if seen[key] || !validIP(ip) {
+			if !validIP(ip) || hasIP(out, ip) {
 				continue
 			}
-			seen[key] = true
 			out = append(out, ip)
 		}
 		if res.ttl > 0 && (minTTL == 0 || res.ttl < minTTL) {
@@ -810,10 +804,9 @@ const breakerCooldown = 90 * time.Second
 func (r *Resolver) unionOrder() []string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	all := append([]string(nil), r.order...)
 	now := time.Now()
-	healthy := make([]string, 0, len(all))
-	for _, ep := range all {
+	healthy := make([]string, 0, len(r.order))
+	for _, ep := range r.order {
 		st := r.state[ep]
 		if st.err != nil && !st.lastTry.IsZero() && now.Sub(st.lastTry) < breakerCooldown {
 			continue
@@ -821,7 +814,7 @@ func (r *Resolver) unionOrder() []string {
 		healthy = append(healthy, ep)
 	}
 	if len(healthy) == 0 {
-		return all
+		return append([]string(nil), r.order...)
 	}
 	// 已测出延迟的端点按快慢排序；还没测过的保持配置顺序排在后面，
 	// 这样首次启动仍然按用户写下的优先级探测，之后自动优先更快的端点。

@@ -685,12 +685,24 @@ func freeLoopbackAddr(addr string) string {
 }
 
 // Status 返回当前状态快照。外部系统代理探活在释放 a.mu 后执行，避免阻塞并发操作。
-func (a *App) Status() Status {
+func (a *App) Status() Status { return a.status(true) }
+
+// StatusSummary 与 Status 相同，但不含按流量排序的主机明细。
+// 供界面/托盘高频状态刷新使用，避免周期性扫描并排序整张主机统计表。
+func (a *App) StatusSummary() Status { return a.status(false) }
+
+func (a *App) status(withHosts bool) Status {
 	a.mu.Lock()
 	sysOn := a.sysOn
 	sysAddr := ""
 	if sysOn {
 		sysAddr = a.sysHeldAddrLocked()
+	}
+	var proxySnap proxy.Snapshot
+	if withHosts {
+		proxySnap = a.px.Snapshot()
+	} else {
+		proxySnap = a.px.SnapshotSummary()
 	}
 	st := Status{
 		Running:         a.runningLocked(),
@@ -704,7 +716,7 @@ func (a *App) Status() Status {
 		DNS:             a.res.Health(),
 		DNSStats:        a.res.Stats(),
 		Health:          a.health,
-		Proxy:           a.px.Snapshot(),
+		Proxy:           proxySnap,
 	}
 	if st.Paused {
 		st.Health.State, st.Health.Reason = HealthPaused, ""

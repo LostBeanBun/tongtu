@@ -717,3 +717,19 @@ func TestParseHostsSupportsMultipleAliases(t *testing.T) {
 		t.Fatalf("多别名 hosts 行解析异常: %+v", out)
 	}
 }
+
+func TestMergeRemoteDeduplicatesPreservingOrder(t *testing.T) {
+	r := &Resolver{static: map[string][]net.IP{
+		"example.com": {net.IPv4(1, 2, 3, 4), net.IP{1, 2, 3, 4}},
+	}}
+	out := []net.IP{net.IPv4(1, 2, 3, 4), net.IPv4(5, 6, 7, 8)}
+	got := r.mergeRemote("example.com", out)
+	if len(got) != 2 || !got[0].Equal(net.IPv4(1, 2, 3, 4)) || !got[1].Equal(net.IPv4(5, 6, 7, 8)) {
+		t.Fatalf("合并去重结果或顺序异常: %v", got)
+	}
+	// 合并必须产生新切片，不得修改缓存/入参。
+	got[0] = net.IPv4(9, 9, 9, 9)
+	if !out[0].Equal(net.IPv4(1, 2, 3, 4)) || !r.static["example.com"][0].Equal(net.IPv4(1, 2, 3, 4)) {
+		t.Fatalf("合并结果不应与入参共享底层数组")
+	}
+}

@@ -564,16 +564,29 @@ func (p *Proxy) whitelistIPs(ctx context.Context, host string) []net.IP {
 	return ips
 }
 
+// SnapshotSummary 返回不含主机明细的统计快照；供界面/托盘高频刷新使用，
+// 避免每个刷新周期都拷贝并排序整张主机统计表。
+func (p *Proxy) SnapshotSummary() Snapshot {
+	return p.snapshot(false)
+}
+
 // Snapshot 返回统计快照。
 func (p *Proxy) Snapshot() Snapshot {
-	return Snapshot{
+	return p.snapshot(true)
+}
+
+func (p *Proxy) snapshot(withHosts bool) Snapshot {
+	snap := Snapshot{
 		Requests: p.c.requests.Load(),
 		Tunnels:  p.c.tunnels.Load(),
 		Active:   p.c.active.Load(),
 		BytesIn:  p.c.bytesIn.Load(),
 		BytesOut: p.c.bytesOut.Load(),
-		Hosts:    p.hosts.top(topHostsInSnapshot),
 	}
+	if withHosts {
+		snap.Hosts = p.hosts.top(topHostsInSnapshot)
+	}
+	return snap
 }
 
 type countingConn struct {

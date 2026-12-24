@@ -350,7 +350,7 @@ func onOff(b bool) string {
 }
 
 func windowStatusOf(a *app.App, cfg *config.Config) windowStatus {
-	st := a.Status()
+	st := a.StatusSummary()
 	level := statusLevel(st.Running,
 		modeWish{st.WantSystemProxy, st.SystemProxy},
 		modeWish{st.WantMITM, st.MITM})

@@ -89,7 +89,7 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onShow func() error,
 	if runtime.GOOS != "darwin" {
 		systray.SetTitle("通途")
 	}
-	systray.SetTooltip(tooltipText(a.Status()))
+	systray.SetTooltip(tooltipText(a.StatusSummary()))
 
 	// Windows / macOS 使用原生快捷操作面板覆盖默认托盘菜单：
 	// 左右键点击托盘图标均立即弹出同一个操作面板，不再构建系统默认右键菜单。
@@ -109,7 +109,7 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onShow func() error,
 				case <-done:
 					return
 				case <-t.C:
-					systray.SetTooltip(tooltipText(a.Status()))
+					systray.SetTooltip(tooltipText(a.StatusSummary()))
 				}
 			}
 		}()
@@ -163,7 +163,7 @@ func onReady(a *app.App, onQuit func(), done chan struct{}, onShow func() error,
 	}
 	pauseTitle := "" // 记住当前标题，只在真正变化时才 SetTitle（避免每 3 秒重建一次菜单）
 	syncState := func() {
-		st := a.Status()
+		st := a.StatusSummary()
 		setCheck(m.sys, st.SystemProxy)
 		setCheck(m.mitm, st.MITM)
 		setCheck(m.steam, contains(st.Services, "steam"))
@@ -250,13 +250,13 @@ func clickLoop(a *app.App, m *menu, done chan struct{}, onQuit func(),
 			}
 			syncState()
 		case <-m.sys.ClickedCh:
-			st := a.Status()
+			st := a.StatusSummary()
 			if err := a.SetMode(!st.SystemProxy); err != nil {
 				fail("切换系统代理模式失败：\n" + err.Error())
 			}
 			syncState()
 		case <-m.mitm.ClickedCh:
-			st := a.Status()
+			st := a.StatusSummary()
 			if !st.MITM {
 				ok, err := EnsureCert(a.DataDir())
 				if err != nil {
@@ -274,12 +274,12 @@ func clickLoop(a *app.App, m *menu, done chan struct{}, onQuit func(),
 			}
 			syncState()
 		case <-m.steam.ClickedCh:
-			if err := SetService(a, "steam", !contains(a.Status().Services, "steam")); err != nil {
+			if err := SetService(a, "steam", !contains(a.StatusSummary().Services, "steam")); err != nil {
 				fail("切换加速服务失败：\n" + err.Error())
 			}
 			syncState()
 		case <-m.github.ClickedCh:
-			if err := SetService(a, "github", !contains(a.Status().Services, "github")); err != nil {
+			if err := SetService(a, "github", !contains(a.StatusSummary().Services, "github")); err != nil {
 				fail("切换加速服务失败：\n" + err.Error())
 			}
 			syncState()
@@ -289,7 +289,7 @@ func clickLoop(a *app.App, m *menu, done chan struct{}, onQuit func(),
 			}
 			refreshAuto()
 		case <-m.copyAddr.ClickedCh:
-			st := a.Status()
+			st := a.StatusSummary()
 			addr := a.ProxyAddr()
 			if !st.Running || addr == "" {
 				fail("本地代理还没启动，暂时没有地址可复制")
@@ -320,7 +320,7 @@ func clickLoop(a *app.App, m *menu, done chan struct{}, onQuit func(),
 // SetService 打开 / 关闭一个加速服务组；至少要保留一个（否则等于全局暂停）。
 // 窗口与托盘菜单共用这一份规则，on 是用户想要的目标状态而不是「切换」。
 func SetService(a *app.App, id string, on bool) error {
-	st := a.Status()
+	st := a.StatusSummary()
 	if contains(st.Services, id) == on {
 		return nil
 	}
