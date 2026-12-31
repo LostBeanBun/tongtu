@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"tongtu/internal/app"
 )
@@ -32,12 +33,18 @@ type API interface {
 
 // Server 是回环 HTTP 控制服务。
 type Server struct {
-	addr       string
-	api        API
-	log        *slog.Logger
-	srv        *http.Server
-	OnShutdown func()
-	OnReload   func() (bool, error)
+	addr         string
+	api          API
+	log          *slog.Logger
+	srv          *http.Server
+	shutdownOnce sync.Once
+	OnShutdown   func()
+	OnReload     func() (bool, error)
+}
+
+// Addr 返回控制服务实际监听的地址（Start 后若配置为 :0 会更新为系统分配端口）。
+func (s *Server) Addr() string {
+	return s.addr
 }
 
 // New 创建控制服务（未监听）。
@@ -57,6 +64,7 @@ func (s *Server) Start() error {
 	if err != nil {
 		return fmt.Errorf("控制端口 %s 不可用（可能已有实例在运行）: %w", s.addr, err)
 	}
+	s.addr = ln.Addr().String()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/status", allowMethod(http.MethodGet, s.handleStatus))
 	mux.HandleFunc("/mode", allowMethod(http.MethodPost, s.handleMode))
@@ -246,7 +254,9 @@ func (s *Server) handlePAC(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"ok": true})
 	if s.OnShutdown != nil {
-		go s.OnShutdown()
+		s.shutdownOnce.Do(func() {
+			go s.OnShutdown()
+		})
 	}
 }
 
@@ -329,7 +339,7 @@ func ProbeControlState(addr string) PortState {
 // FreeLoopbackAddr 在 addr 所在的回环主机上找一个空闲端口，返回 "host:port"。
 func FreeLoopbackAddr(addr string) (string, bool) {
 	host, _, err := net.SplitHostPort(addr)
-	if err != nil || host == "" {
+	if err != nil || !isLoopbackHost(host) {
 		host = "127.0.0.1"
 	}
 	ln, err := net.Listen("tcp", net.JoinHostPort(host, "0"))

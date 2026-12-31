@@ -1,12 +1,20 @@
 package control
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+	"tongtu/internal/app"
 )
 
 func TestProbeControlNoListener(t *testing.T) {
@@ -156,5 +164,291 @@ func TestProbeControlForeignHTTP404(t *testing.T) {
 	addr := hostPort(t, srv.URL)
 	if got := ProbeControlState(addr); got != PortForeignHTTP {
 		t.Fatalf("返回 404 的第三方 HTTP 服务应报告 PortForeignHTTP，实际 %v", got)
+	}
+}
+
+func TestFreeLoopbackAddrNonLoopbackFallback(t *testing.T) {
+	for _, input := range []string{"0.0.0.0:19181", "192.168.1.10:19181", "[::]:19181"} {
+		addr, ok := FreeLoopbackAddr(input)
+		if !ok {
+			t.Fatalf("FreeLoopbackAddr(%q) 应返回可用回环地址", input)
+		}
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil || host != "127.0.0.1" {
+			t.Fatalf("FreeLoopbackAddr(%q) = %q, want host 127.0.0.1", input, addr)
+		}
+	}
+}
+
+func TestParseBool(t *testing.T) {
+	cases := []struct {
+		in   string
+		val  bool
+		want bool
+	}{
+		{"1", true, true},
+		{"TRUE", true, true},
+		{" on ", true, true},
+		{"yes", true, true},
+		{"0", false, true},
+		{"false", false, true},
+		{"off", false, true},
+		{"no", false, true},
+		{"", false, false},
+		{"maybe", false, false},
+	}
+	for _, tc := range cases {
+		v, ok := parseBool(tc.in)
+		if v != tc.val || ok != tc.want {
+			t.Fatalf("parseBool(%q) = (%v, %v), want (%v, %v)", tc.in, v, ok, tc.val, tc.want)
+		}
+	}
+}
+
+type stubBasicAPI struct {
+	mu       sync.Mutex
+	status   app.Status
+	setErr   error
+	lastMode bool
+}
+
+func (a *stubBasicAPI) Status() app.Status {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.status
+}
+
+func (a *stubBasicAPI) SetMode(sys bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.setErr != nil {
+		return a.setErr
+	}
+	a.lastMode = sys
+	a.status.SystemProxy = sys
+	return nil
+}
+
+type stubFullAPI struct {
+	stubBasicAPI
+	pauseErr  error
+	resumeErr error
+	lastPause time.Duration
+	resumed   bool
+	pacScript string
+}
+
+func (a *stubFullAPI) PauseFor(d time.Duration) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.pauseErr != nil {
+		return a.pauseErr
+	}
+	a.lastPause = d
+	a.status.Paused = true
+	return nil
+}
+
+func (a *stubFullAPI) Resume() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.resumeErr != nil {
+		return a.resumeErr
+	}
+	a.resumed = true
+	a.status.Paused = false
+	return nil
+}
+
+func (a *stubFullAPI) PACScript() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.pacScript
+}
+
+func TestServerStartValidationAndIdleShutdown(t *testing.T) {
+	api := &stubBasicAPI{status: app.Status{Running: true, Listen: "127.0.0.1:19180"}}
+	srv := New("0.0.0.0:19181", api, nil)
+	if err := srv.Start(); err == nil {
+		t.Fatal("非回环地址应被 Start 拒绝")
+	}
+	if err := srv.Shutdown(context.Background()); err != nil {
+		t.Fatalf("未启动服务 Shutdown 不应报错: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	busy := New(ln.Addr().String(), api, nil)
+	if err := busy.Start(); err == nil {
+		t.Fatal("端口被占用时 Start 应返回错误")
+	}
+}
+
+func TestServerEndpointsEndToEnd(t *testing.T) {
+	api := &stubFullAPI{
+		stubBasicAPI: stubBasicAPI{
+			status: app.Status{Running: true, Listen: "127.0.0.1:19180", SystemProxy: false},
+		},
+		pacScript: "function FindProxyForURL(url, host) { return 'DIRECT'; }",
+	}
+	srv := New("127.0.0.1:0", api, nil)
+	srv.OnReload = func() (bool, error) { return true, nil }
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start 失败: %v", err)
+	}
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	addr := srv.Addr()
+	ctx := context.Background()
+
+	if got := ProbeControlState(addr); got != PortTongtu {
+		t.Fatalf("真实控制服务应被识别为 PortTongtu，实际 %v", got)
+	}
+
+	// GET /status
+	body, err := Call(ctx, addr, "/status", http.MethodGet)
+	if err != nil {
+		t.Fatalf("GET /status 失败: %v", err)
+	}
+	var st app.Status
+	if err := json.Unmarshal(body, &st); err != nil || !st.Running || st.Listen != "127.0.0.1:19180" {
+		t.Fatalf("status 响应异常: %s (%v)", string(body), err)
+	}
+
+	// 方法不允许 -> 405
+	if _, err := Call(ctx, addr, "/status", http.MethodPost); err == nil || !strings.Contains(err.Error(), "HTTP 405") {
+		t.Fatalf("POST /status 应返回 405，实际 %v", err)
+	}
+
+	// POST /mode 正常与异常
+	if _, err := Call(ctx, addr, "/mode?sysproxy=true", http.MethodPost); err != nil {
+		t.Fatalf("POST /mode 失败: %v", err)
+	}
+	if !api.Status().SystemProxy {
+		t.Fatal("SetMode(true) 未生效")
+	}
+	if _, err := Call(ctx, addr, "/mode?sysproxy=invalid", http.MethodPost); err == nil || !strings.Contains(err.Error(), "HTTP 400") {
+		t.Fatalf("非法 sysproxy 应返回 400，实际 %v", err)
+	}
+	api.mu.Lock()
+	api.setErr = errors.New("sysproxy conflict")
+	api.mu.Unlock()
+	if _, err := Call(ctx, addr, "/mode?sysproxy=false", http.MethodPost); err == nil || !strings.Contains(err.Error(), "HTTP 409") {
+		t.Fatalf("SetMode 失败应返回 409，实际 %v", err)
+	}
+	api.mu.Lock()
+	api.setErr = nil
+	api.mu.Unlock()
+
+	// POST /pause 正常与异常
+	if _, err := Call(ctx, addr, "/pause?duration=15m", http.MethodPost); err != nil {
+		t.Fatalf("POST /pause 失败: %v", err)
+	}
+	api.mu.Lock()
+	gotPause := api.lastPause
+	api.mu.Unlock()
+	if gotPause != 15*time.Minute {
+		t.Fatalf("PauseFor duration = %v, want 15m", gotPause)
+	}
+	if _, err := Call(ctx, addr, "/pause?duration=-5m", http.MethodPost); err == nil || !strings.Contains(err.Error(), "HTTP 400") {
+		t.Fatalf("负数 duration 应返回 400，实际 %v", err)
+	}
+	api.mu.Lock()
+	api.pauseErr = errors.New("pause boom")
+	api.mu.Unlock()
+	if _, err := Call(ctx, addr, "/pause", http.MethodPost); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("PauseFor 失败应返回 500，实际 %v", err)
+	}
+
+	// POST /resume 正常与异常
+	if _, err := Call(ctx, addr, "/resume", http.MethodPost); err != nil {
+		t.Fatalf("POST /resume 失败: %v", err)
+	}
+	api.mu.Lock()
+	api.resumeErr = errors.New("resume boom")
+	api.mu.Unlock()
+	if _, err := Call(ctx, addr, "/resume", http.MethodPost); err == nil || !strings.Contains(err.Error(), "HTTP 500") {
+		t.Fatalf("Resume 失败应返回 500，实际 %v", err)
+	}
+
+	// POST /reload 正常与异常
+	body, err = Call(ctx, addr, "/reload", http.MethodPost)
+	if err != nil || !strings.Contains(string(body), `"changed":true`) {
+		t.Fatalf("POST /reload 异常: %s (%v)", string(body), err)
+	}
+	srv.OnReload = func() (bool, error) { return false, errors.New("bad config") }
+	if _, err := Call(ctx, addr, "/reload", http.MethodPost); err == nil || !strings.Contains(err.Error(), "HTTP 400") {
+		t.Fatalf("OnReload 失败应返回 400，实际 %v", err)
+	}
+
+	// GET /proxy.pac
+	body, err = Call(ctx, addr, "/proxy.pac", http.MethodGet)
+	if err != nil || !strings.Contains(string(body), "FindProxyForURL") {
+		t.Fatalf("GET /proxy.pac 异常: %s (%v)", string(body), err)
+	}
+}
+
+func TestServerUnsupportedOptionalEndpoints(t *testing.T) {
+	api := &stubBasicAPI{status: app.Status{Running: true, Listen: "127.0.0.1:19180"}}
+	srv := New("127.0.0.1:0", api, nil)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start 失败: %v", err)
+	}
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	ctx := context.Background()
+	for _, tc := range []struct {
+		path   string
+		method string
+	}{
+		{"/pause", http.MethodPost},
+		{"/resume", http.MethodPost},
+		{"/reload", http.MethodPost},
+		{"/proxy.pac", http.MethodGet},
+	} {
+		if _, err := Call(ctx, srv.Addr(), tc.path, tc.method); err == nil || !strings.Contains(err.Error(), "HTTP 501") {
+			t.Fatalf("%s %s 应返回 501，实际 %v", tc.method, tc.path, err)
+		}
+	}
+}
+
+func TestServerShutdownCallbackRunsOnce(t *testing.T) {
+	api := &stubBasicAPI{status: app.Status{Running: true, Listen: "127.0.0.1:19180"}}
+	srv := New("127.0.0.1:0", api, nil)
+	var calls atomic.Int32
+	done := make(chan struct{}, 1)
+	srv.OnShutdown = func() {
+		calls.Add(1)
+		select {
+		case done <- struct{}{}:
+		default:
+		}
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start 失败: %v", err)
+	}
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = Call(context.Background(), srv.Addr(), "/shutdown", http.MethodPost)
+		}()
+	}
+	wg.Wait()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待 OnShutdown 回调超时")
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("并发 /shutdown 仅应触发一次 OnShutdown，实际触发 %d 次", got)
 	}
 }
